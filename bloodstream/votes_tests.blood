@@ -1,0 +1,59 @@
+namespace bloodstream
+
+test "vote recovery accepts only a torn final append after a complete frame" {
+    let first = vote_frame(Vote { id: 1, promised: 3 }, 0)
+    let offset = first.len()
+    let second = vote_frame(Vote { id: 1, promised: 6 }, offset)
+    first.push_bytes(second.view_of())
+    let data = first.into_vec()
+    for i in 0..offset {
+        let missing: Option<Vote> = try read_votes(data[0..i])
+        assert missing.is_none()
+    }
+    for i in offset..data.len() {
+        let restored = read_votes(data[0..i])?
+        assert restored.promised == 3
+    }
+    assert read_votes(data)?.promised == 6
+    for i in offset..data.len() {
+        data[i] ^= 1
+        let corrupt: Option<Vote> = try read_votes(data)
+        assert corrupt.is_none()
+        data[i] ^= 1
+    }
+}
+
+test "later ballots cannot implicitly promote an old accepted value" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.create_dir("/db")?
+        let addr = std.sys.SocketAddr.parse("127.0.0.1:1111")?
+        let group = "1111,2222,3333"
+        init_r3("/db", addr, group)?
+        let b = restore_r3(recover_files("/db", "")?, addr, group)?
+        let req = Request { v: 1, op: "accept", group: group.clone(), ballot: 5, batch: [Write { subject: "x", payload: "old" }] }
+        assert peer_request(mut b, req)?.status == "ok"
+        let beat = Request { v: 1, op: "beat", group: group.clone(), ballot: 7, start: 2 }
+        assert peer_request(mut b, beat)?.status == "behind"
+        assert b.records.is_empty()
+        let repair = Request { v: 1, op: "learn", group: group.clone(), ballot: 7, batch: [Write { subject: "x", payload: "new" }] }
+        assert peer_request(mut b, repair)?.status == "ok"
+        let restored = restore_r3(recover_files("/db", "")?, addr, group)?
+        assert restored.records[0].payload == "new"
+    }
+}
+
+test "stable vote survives a simulated disk crash" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(193)
+        std.sys.Fs.create_dir("/db")?
+        let vote = Vote { id: 1, promised: 3 }
+        replace_vote("/db", vote)?
+        vote.accepted = 3
+        vote.slot = 1
+        vote.value.push(Write { subject: "x", payload: "accepted" })
+        persist("/db", vote)?
+        std.sim.Env.disk_crash()
+        let after = read_votes(std.sys.Fs.read("/db/r3.json")?)?
+        assert after.accepted == 3 && after.value[0].payload == "accepted"
+    }
+}

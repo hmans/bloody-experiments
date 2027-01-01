@@ -1,0 +1,29 @@
+namespace bloodychat.remote
+
+pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll }
+    fails { std.sys.IoError, http.RouteConflict, std.Malformed } {
+    let args = std.os.args()
+    let browser = args.len() == 3 && args[0] == "web"
+    if !browser && args.len() != 2 {
+        std.sys.Stdio.write_out("Usage: bloodychat [web] BLOODSTREAM_ADDRESS[,ADDRESS,ADDRESS] PORT\n")?
+        return
+    }
+    let seeds: Vec<std.sys.SocketAddr> = []
+    for address in std.text.split(args[args.len() - 2], ",") {
+        let addr = std.sys.SocketAddr.parse(address)?
+        if seeds.contains(addr) { fail std.sys.IoError { kind: .Invalid, path: "duplicate seed" } }
+        seeds.push(addr)
+    }
+    if seeds.len() != 1 && seeds.len() != 3 { fail std.sys.IoError { kind: .Invalid, path: "seed count" } }
+    let listen = std.sys.SocketAddr.parse("127.0.0.1:${args[args.len() - 1]}")?
+    if seeds.len() == 1 {
+        loop {
+            if (try bloodstream.endpoints(seeds[0])) is .Ok(found) {
+                seeds = found
+                break
+            }
+            std.sys.Clock.sleep(.{ ns: 500000000 })
+        }
+    }
+    bloodychat.network(seeds, listen, browser)?
+}

@@ -1,0 +1,357 @@
+namespace bloodflow
+
+priv struct Sub { ages: Vec<u64> = [], cursor: u64 = 0, local_last: u64 = 0, wire: u32 = 0, id: u32, pattern: str, queue: str, wild: bool, last: u64 = 0 }
+priv struct Output {
+    remote: u64 = 0, dial: u64 = 0, fresh: bool = true, seen: u64 = 0,
+    plain_serial: u64 = 0, forwarded: u64 = 0, received: u64 = 0,
+    subs: Vec<Sub> = [], tx: std.bytes.Bytes, dead: bool = false, sent: u64 = 0, blocked: u64 = 0 }
+
+priv fn valid(s: str, pattern: bool) -> bool {
+    if s.is_empty() { return false }
+    let start: u64 = 0
+    let tokens: u64 = 1
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 33 || c > 126 { return false }
+        if c == 46 {
+            if i == start || tokens >= 16 { return false }
+            start = i + 1
+            tokens += 1
+        }
+        if c == 42 || c == 62 {
+            if !pattern || start != i || (i + 1 < s.len() && (c == 62 || s.byte(i+1) != 46)) { return false }
+        }
+    }
+    start < s.len()
+}
+
+priv fn matches(sub: Sub, s: str) -> bool {
+    if !sub.wild { return sub.pattern == s }
+    let pat = sub.pattern.split(".")
+    let tokens = s.split(".")
+    for i in 0..pat.len() {
+        if i >= tokens.len() { return false }
+        if pat[i] == ">" { return true }
+        if pat[i] != "*" && pat[i] != tokens[i] { return false }
+    }
+    pat.len() == tokens.len()
+}
+
+priv fn room(mut out: Output, size: u64) -> bool {
+    if out.tx.len() + size > 4194304 && out.sent > 0 {
+        out.tx.consume(out.sent)
+        out.sent = 0
+    }
+    if out.tx.len() + size > 4194304 { out.dead = true }
+    !out.dead
+}
+
+priv fn enqueue(mut out: Output, frame: [u8], op: u8, id: u32) {
+    if !room(mut out,frame.len()) { return }
+    out.tx.push_u32_be((frame.len()-4).to_u32())
+    out.tx.push_byte(op)
+    out.tx.push_bytes(frame[5..7])
+    out.tx.push_u32_be(id)
+    out.tx.push_bytes(frame[11..frame.len()])
+}
+
+@derive(Copy)
+priv struct Target { peer: u64, index: u64 }
+
+// One-based linked lists keep every matching subscription, including overlaps.
+@derive(Copy)
+priv struct Link { target: Target, previous: u64 }
+priv struct Memo { targets: Vec<Target> }
+priv struct Routes {
+    memo: Map<str,u64> = Map.new(), resolved: Vec<Memo> = [], stored: u64 = 0,
+    key: std.bytes.Bytes, targets: Vec<Target> = [],
+    dirty: bool = true, exact: Map<str,u64> = Map.new(),
+    links: Vec<Link> = [], free: Vec<u64> = [], wild: Vec<Branch> = [],
+}
+
+// Output and subscription positions can change on either swap_remove.
+// Rebuild once on the next publish, even after a burst of edits.
+priv fn forget(mut cache: Routes) {
+    cache.memo = Map.new()
+    cache.resolved.clear()
+    cache.stored = 0
+}
+
+priv fn invalidate(mut cache: Routes) {
+    if !cache.resolved.is_empty() { forget(mut cache) }
+    cache.key.clear()
+    cache.dirty = true
+}
+
+priv fn attach(mut cache: Routes, sub: Sub, target: Target) {
+    let previous = cache.exact.lookup(sub.pattern) ?? 0
+    let link = Link { target, previous }
+    if (try cache.free.pop()) is .Ok(pos) {
+        cache.links[pos-1] = link
+        cache.exact.insert(sub.pattern.clone(),pos)
+    } else {
+        cache.links.push(link)
+        cache.exact.insert(sub.pattern.clone(),cache.links.len())
+    }
+}
+
+// Unlink a removed target, or repair the last target moved into its slot.
+priv fn detach(mut cache: Routes, sub: Sub, peer: u64, index: u64, replacement: Option<u64>) {
+    if cache.dirty { return }
+    if sub.wild { invalidate(mut cache); return }
+    let pos = cache.exact.lookup(sub.pattern) ?? 0
+    let parent: u64 = 0
+    while pos != 0 {
+        let target = cache.links[pos-1].target
+        if target.peer == peer && target.index == index {
+            if replacement is .Some(j) {
+                cache.links[pos-1].target = Target { peer, index: j }
+                return
+            }
+            let next = cache.links[pos-1].previous
+            if parent != 0 { cache.links[parent-1].previous = next }
+            else if next != 0 { cache.exact.insert(sub.pattern.clone(),next) }
+            else { let _ = cache.exact.remove(sub.pattern) }
+            cache.free.push(pos)
+            return
+        }
+        parent = pos
+        pos = cache.links[pos-1].previous
+    }
+    invalidate(mut cache)
+}
+
+priv fn rebuild(mut cache: Routes, outs: Vec<Output>) {
+    cache.exact = Map.new()
+    cache.links.clear()
+    cache.free.clear()
+    cache.wild.clear()
+    for i in 0..outs.len() {
+        for j in 0..outs[i].subs.len() {
+            let target = Target { peer: i, index: j }
+            let sub = outs[i].subs[j]
+            if sub.wild { add_pattern(mut cache.wild,sub.pattern,target); continue }
+            attach(mut cache,sub,target)
+        }
+    }
+    cache.dirty = false
+}
+
+priv fn route(mut outs: Vec<Output>, mut cache: Routes, frame: [u8], end: u64, serial: u64, incoming: bool, selected: u32) -> bool {
+    if end == 11 { return false }
+    if !std.bytes.eq(cache.key.view_of(),frame[11..end]) {
+        if cache.dirty { rebuild(mut cache,outs) }
+        let name = frame[11..end]
+        let pos = cache.exact.lookup_bytes(name) ?? 0
+        cache.key.clear()
+        cache.targets.clear()
+        // The exact map already supports allocation-free byte lookups.
+        // Memoize only the wildcard portion, bounded by keys and fan-out.
+        if cache.wild.is_empty() {
+            if pos == 0 {
+                let .Ok(subject) = try std.bytes.to_str_ascii(name) else { return false }
+                if !valid(subject,false) { return false }
+            }
+        } else if cache.memo.lookup_bytes(name) is .Some(slot) {
+            for t in cache.resolved[slot].targets { cache.targets.push(t) }
+        } else {
+            let .Ok(subject) = try std.bytes.to_str_ascii(name) else { return false }
+            if !valid(subject,false) { return false }
+            collect(cache.wild,0,subject.split("."),0,mut cache.targets)
+            if cache.resolved.len() >= 2048 || cache.stored + cache.targets.len() > 16384 {
+                forget(mut cache)
+            }
+            cache.memo.insert(subject.clone(),cache.resolved.len())
+            cache.stored += cache.targets.len()
+            cache.resolved.push(Memo { targets: cache.targets.clone() })
+        }
+        while pos != 0 {
+            cache.targets.push(cache.links[pos-1].target)
+            pos = cache.links[pos-1].previous
+        }
+        // Preserve the original per-connection subscription slot order on overlap.
+        if cache.targets.len() > 1 {
+            cache.targets.sort_by_key(|t: Target| { t.peer * 4096 + t.index })
+        }
+        cache.key.push_bytes(name)
+    }
+    let winners: Vec<Target> = []
+
+    for candidate in cache.targets {
+        let i = candidate.peer
+        let j = candidate.index
+        if outs[i].dead { continue }
+        let remote = outs[i].remote != 0
+        if incoming {
+            if remote { continue }
+            if selected != 0 {
+                if outs[i].subs[j].wire != selected || outs[i].subs[j].queue.is_empty() { continue }
+            } else if !outs[i].subs[j].queue.is_empty() { continue }
+        }
+        if outs[i].tx.len() - outs[i].sent + frame.len() > 4194304 { outs[i].dead = true; continue }
+        if outs[i].subs[j].queue.is_empty() {
+            if remote {
+                // Send a single plain copy
+                // even when a remote node has several matching patterns.
+                if outs[i].plain_serial != serial {
+                    outs[i].plain_serial = serial
+                    enqueue(mut outs[i],frame,10,0)
+                    outs[i].forwarded += 1
+                }
+            } else {
+                let id = outs[i].subs[j].id
+                enqueue(mut outs[i],frame,5,id)
+            }
+            continue
+        }
+        let found = for k in 0..winners.len() {
+            let other = winners[k]
+            let a = outs[i].subs[j]
+            let b = outs[other.peer].subs[other.index]
+            if a.pattern == b.pattern && a.queue == b.queue {
+                if (incoming && a.local_last < b.local_last) || (!incoming && a.last < b.last) {
+                    winners[k] = candidate
+                }
+                break true
+            }
+        } else { false }
+        if !found { winners.push(candidate) }
+    }
+    for w in winners {
+        let id = outs[w.peer].subs[w.index].id
+        // Each remote member has a virtual turn. Compare the oldest turn
+        // with local workers, then rotate independently at the destination.
+        if incoming { outs[w.peer].subs[w.index].local_last = serial }
+        else if outs[w.peer].subs[w.index].ages.is_empty() { outs[w.peer].subs[w.index].last = serial }
+        else {
+            let at = outs[w.peer].subs[w.index].cursor
+            let next = (at+1) % outs[w.peer].subs[w.index].ages.len()
+            outs[w.peer].subs[w.index].ages[at] = serial
+            let oldest = outs[w.peer].subs[w.index].ages[next]
+            outs[w.peer].subs[w.index].cursor = next
+            outs[w.peer].subs[w.index].last = oldest
+        }
+        if outs[w.peer].remote == 0 { enqueue(mut outs[w.peer],frame,5,id) }
+        else {
+            enqueue(mut outs[w.peer],frame,10,id)
+            outs[w.peer].forwarded += 1
+        }
+    }
+    true
+}
+
+// Input includes the four-byte length. Only publications may carry payload bytes.
+priv fn dispatch(mut outs: Vec<Output>, i: u64, mut cache: Routes, frame: [u8], mut serial: u64, mut mesh: Mesh, now: u64) -> bool {
+    let op = frame[4]
+    let end = 11 + frame[5].to_u64()
+    let data = end + frame[6].to_u64()
+    let id = std.bytes.load_u32_be(frame,7)
+    if data > frame.len() || frame.len()-data > 1048576 { return false }
+    if op == 7 && end == frame.len() { return hello(mut outs,i,mesh,id.to_u64(),frame[11..end],now) }
+    let incoming = outs[i].remote != 0
+    if outs[i].dial != 0 && !incoming { return false }
+    if outs[i].fresh && mesh.me != 0 && !incoming {
+        let local: u64 = 0
+        for o in outs { if !o.fresh && o.remote == 0 { local += 1 } }
+        if local >= 64 { return false }
+    }
+    outs[i].fresh = false
+    if incoming {
+        if op == 11 && frame.len() == 11 { control(mut outs[i],12,0); return true }
+        if op == 12 && frame.len() == 11 { outs[i].seen = now; return true }
+        if op != 8 && op != 9 && op != 10 { return false }
+    } else {
+        if op == 16 && frame.len() == 11 && id > 0 && id <= 3 {
+            report(mut outs,i,id)
+            return true
+        }
+        if op > 4 { return false }
+    }
+    if op == 4 && frame.len() == 11 {
+        enqueue(mut outs[i], frame, 6, id)
+        return true
+    }
+    if op == 2 || op == 3 || op == 8 || op == 9 { cache.key.clear() }
+    if (op == 3 || op == 9) && frame.len() == 11 {
+        for j in 0..outs[i].subs.len() {
+            if outs[i].subs[j].id == id {
+                if !incoming && mesh.me != 0 {
+                    let removed = outs[i].subs[j].clone()
+                    withdraw(mut mesh,mut outs,removed)
+                }
+                let last = outs[i].subs.len()-1
+                detach(mut cache,outs[i].subs[j],i,j,.None)
+                if j != last { detach(mut cache,outs[i].subs[last],i,last,.Some(j)) }
+                if (try outs[i].subs.swap_remove(j)) is .Err { return false }
+                return true
+            }
+        }
+        // A newly connected peer may have skipped an already dead
+        // subscriber during its snapshot. Withdrawal is idempotent.
+        return incoming
+    }
+    if end != data {
+        let .Ok(extra) = try std.bytes.to_str_ascii(frame[end..data]) else { return false }
+        if !valid(extra, false) { return false }
+    }
+    if (op == 1 && id == 0) || op == 10 {
+        if incoming { outs[i].received += 1 }
+        serial += 1
+        return route(mut outs,mut cache,frame,end,serial,incoming,id)
+    }
+    if (incoming && op != 8) || (!incoming && op != 2) { return false }
+    if id == 0 || (incoming && data+4 != frame.len()) || (!incoming && data != frame.len()) { return false }
+    let .Ok(s) = try std.bytes.to_str_ascii(frame[11..end]) else { return false }
+    if !valid(s,true) { return false }
+    let .Ok(q) = try std.bytes.to_str_ascii(frame[end..data]) else { return false }
+    let wild = s.contains("*") || s.contains(">")
+    let sub = Sub { id, pattern: s.clone(), queue: q.clone(), wild }
+    if incoming {
+        let weight = std.bytes.load_u32_be(frame,data).to_u64()
+        if weight == 0 || weight > 4096 || (q.is_empty() && weight != 1) { return false }
+        let total = weight
+        let update = outs[i].subs.len()
+        for j in 0..outs[i].subs.len() {
+            if outs[i].subs[j].id == id {
+                if outs[i].subs[j].pattern != s || outs[i].subs[j].queue != q { return false }
+                update = j
+            } else { total += if outs[i].subs[j].ages.is_empty() { 1 } else { outs[i].subs[j].ages.len() } }
+        }
+        if total > 4096 { return false }
+        if weight > 1 { sub.ages = Vec.filled(weight,0) }
+        if update < outs[i].subs.len() {
+            // Retain existing virtual turns in oldest-first order.
+            let old = outs[i].subs[update]
+            sub.last = old.last
+            if weight > 1 {
+                if old.ages.is_empty() { sub.ages[0] = old.last }
+                else {
+                    for k in 0..weight {
+                        if k == old.ages.len() { break }
+                        sub.ages[k] = old.ages[(old.cursor+k) % old.ages.len()]
+                    }
+                }
+            }
+            outs[i].subs[update] = sub
+            return true
+        }
+    } else {
+        if outs[i].subs.len() >= 64 { return false }
+        for old in outs[i].subs { if old.id == id { return false } }
+        if mesh.me != 0 && !register(mut mesh,mut outs,mut sub) { return false }
+    }
+    if wild { invalidate(mut cache) }
+    else if !cache.dirty { attach(mut cache,sub,Target { peer: i, index: outs[i].subs.len() }) }
+    outs[i].subs.push(sub)
+    true
+}
+
+test "wildcards consume whole tokens" {
+    assert valid("a.*.>", true)
+    assert !valid("a..b", false)
+    assert !valid("a.>.b", true)
+    assert !valid("a.*", false)
+    let sub = Sub { id: 1, pattern: "a.*.>", queue: "", wild: true }
+    assert matches(sub,"a.b.c")
+    assert !matches(sub,"a.b")
+}

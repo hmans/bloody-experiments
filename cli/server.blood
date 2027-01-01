@@ -1,0 +1,25 @@
+namespace bloodstreamcli.server
+
+pub fn main() fails { std.sys.IoError, http.ClientError, std.Malformed, bloodstream.InvalidSubject, bloodstream.Corrupt, std.json.Bad } {
+    let cfg = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 0 }
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, tls.Disabled, http.DnsLookup, http.Client.Reactor(cfg) } {
+        let args = std.os.args()
+        if args.len()==4 && (args[0]=="init-s3" || args[0]=="restore-s3") {
+            bloodstream.provision_s3(args[1],args[2],args[3],args[0]=="restore-s3")?
+            return
+        }
+        if (args.len() == 4 && args[0] == "init") || ((args.len()==4 || args.len()==5) && args[0]=="r3") {
+            let addr = std.sys.SocketAddr.parse("127.0.0.1:${args[2]}")?
+            if args[0] == "init" { bloodstream.init_r3(args[1], addr, args[3])? }
+            else { bloodstream.serve(args[1], addr, if args.len()==5 { args[4].clone() } else { "" }, args[3])? }
+            return
+        }
+        if args.len() < 2 || args.len() > 3 {
+            std.sys.Stdio.write_out("Usage: bloodstream-server DIRECTORY PORT [BUCKET_URL]\n       bloodstream-server init DIRECTORY PORT PORT1,PORT2,PORT3\n       bloodstream-server r3 DIRECTORY PORT PORT1,PORT2,PORT3 [S3_PREFIX]\n       bloodstream-server init-s3|restore-s3 EMPTY_ROOT PORT1,PORT2,PORT3 S3_PREFIX\n")?
+            return
+        }
+        let addr = std.sys.SocketAddr.parse("127.0.0.1:${args[1]}")?
+        let bucket = if args.len() == 3 { args[2].clone() } else { "" }
+        bloodstream.serve(args[0], addr, bucket)?
+    }
+}

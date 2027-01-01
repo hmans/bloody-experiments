@@ -1,0 +1,270 @@
+namespace bloodstream
+
+// The server understands subjects and sequences. Payloads belong to its clients.
+priv struct Broker {
+    stream: Stream,
+    r: Replica = Replica {},
+    records: Vec<Record>,
+    heads: Map<str, u64>,
+}
+
+priv fn open_broker(move stream: Stream) -> Broker
+    needs { std.sys.Fs, http.Client }
+    fails { std.sys.IoError, http.ClientError, InvalidSubject, Corrupt } {
+    let replay = stream.replay(">")?
+    let heads: Map<str, u64> = Map.new()
+    let records = replay.records
+    for i in 0..records.len() {
+        let r = records[i]
+        if r.sequence != i + 1 || std.json.encode(r).len() > 900000 { fail Corrupt {} }
+        heads.insert(r.subject.clone(), r.sequence)
+    }
+    Broker { stream, records, heads }
+}
+
+priv fn dispatch(mut b: Broker, req: Request) -> Response
+    needs { std.sys.Fs, http.Client, std.sys.Clock } fails { std.sys.IoError, Corrupt } {
+    let head = b.records.len()
+    let bad = Response { v: 1, status: "invalid", head }
+    if req.v != 1 { return bad }
+    let clustered = !b.r.members.is_empty()
+    if clustered {
+        if !req.group.is_empty() { return peer_request(mut b, req)? }
+        if req.op == "status" {
+            let status = peer_reply(b, if b.r.leader { "leader" } else { "follower" })
+            status.members = b.r.vote.group.clone()
+            return status
+        }
+        if !b.r.leader { return peer_reply(b, "unavailable") }
+    }
+    if req.op == "info" { return Response { v: 1, status: "ok", head } }
+    if req.op == "replay" {
+        if req.start == 0 || req.start > head + 1 { return bad }
+        let page: Vec<Record> = []
+        let bytes: u64 = 0
+        for i in req.start - 1..head {
+            let item = b.records[i]
+            bytes += std.json.encode(item).len() + 1
+            if bytes > 1000000 || page.len() == 64 { break }
+            page.push(item.clone())
+        }
+        return Response { v: 1, status: "ok", head, records: page }
+    }
+    if !clustered && req.op == "archive" && !b.stream.bucket.is_empty() {
+        // Upload failures precede the local manifest switch. Disk errors remain fatal.
+        let _ = b.stream.archive() catch {
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => { return Response { v: 1, status: "unavailable", head } },
+            _ => ?
+        }
+        return Response { v: 1, status: "ok", head }
+    }
+    if clustered || req.op != "commit" { return bad }
+    let ack = check_commit(b.heads, Group {}, head, req)
+    if ack.status != "ok" { return ack }
+    let staged: Vec<Record> = []
+    for item in req.batch {
+        staged.push(Record { sequence: head + staged.len() + 1, subject: item.subject.clone(),
+            payload: item.payload.clone() })
+    }
+    commit_records(mut b.stream, staged)?
+    for item in staged {
+        b.heads.insert(item.subject.clone(), item.sequence)
+        b.records.push(item.clone())
+    }
+    Response { v: 1, status: "ok", first: head + 1, head: b.records.len() }
+}
+
+/// One directory and one stream per process. Serialize compare-and-append and
+/// replay so that a new connection can resolve an interrupted acknowledgement.
+pub fn serve(root: str, addr: std.sys.SocketAddr, bucket: str, group: str = "")
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads, std.sys.Poll, std.sys.Process, http.Client }
+    fails { std.sys.IoError, http.ClientError, InvalidSubject, Corrupt, std.json.Bad } {
+    let .Some(lock) = std.sys.Fs.try_lock_path("$root/writer.lock")? else { fail wire_error() }
+    defer lock.release()
+    let clustered = !group.is_empty()
+    if clustered != std.sys.Fs.exists("$root/r3.json")? { fail Corrupt {} }
+    let stream = if clustered && !bucket.is_empty() {
+        if std.sys.Fs.exists("$root/manifest.json")? { fail Corrupt {} }
+        Stream { root: root.clone(), bucket: bucket.clone(), state: Manifest { width: 1, segments: [], tail: [] } }
+    } else if std.sys.Fs.exists("$root/manifest.json")? {
+        recover_files(root, bucket)?
+    } else if clustered { fail Corrupt {} } else { create(root, bucket, 64)? }
+    let broker = if clustered { restore_r3(move stream, addr, group)? } else { open_broker(move stream)? }
+    let listener = std.sys.Net.listen(addr, .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let inbox = std.sync.Channel.new<bloodflow.Incoming>(128)
+    let sink = inbox.sink()
+    defer std.sync.Sink.release(move sink)
+    let thread = bloodflow.start(move inbox,broker.r.members,broker.r.vote.id)?
+    defer { sink.close(); std.sys.Thread.join(move thread) }
+    std.sys.Stdio.write_out("Bloodstream ready on port ${addr.port()} at sequence ${broker.records.len()}\n")?
+    let subs: Vec<std.os.Fd> = []
+    defer close_subs(move subs)
+    if clustered {
+        step_down(mut broker.r)
+        std.sys.Net.set_nonblocking(listener, true)?
+    }
+    let clients: Vec<std.os.Fd> = []
+    defer close_subs(move clients)
+    let links: Vec<Relay> = []
+    defer shutdown_relays(move links)
+    let pubs: Vec<Publisher> = []
+    defer shutdown_publishers(move pubs)
+    let cursor: u64 = 0
+    let pending = Group {}
+    loop {
+        if !clients.is_empty() && (clients.len() >= 128 || pending.bytes >= 262144 ||
+            std.sys.Clock.now() >= pending.until) {
+            finish_group(mut broker, mut subs, mut clients, mut pending)?
+        }
+        let active = false
+        if clustered && clients.is_empty() {
+            tick(mut broker)?
+            pump_relays(mut links,broker.r.vote.promised)
+            if broker.r.leader && !pubs.is_empty() {
+                active = pump_publishers(mut pubs, mut cursor, mut broker, mut subs)?
+                if active { tick(mut broker)? }
+            }
+            if !broker.r.leader {
+                disconnect_all(mut pubs)
+                while !subs.is_empty() {
+                    match move subs.try_pop() {
+                        .Some(old) => std.sys.Net.close_quiet(move old)
+                        .None => break
+                    }
+                }
+            } else if std.sys.Clock.now() >= broker.r.pulse {
+                sweep(mut subs, .Some(broker.records.len()))
+                broker.r.pulse = std.sys.Clock.now() + 1000000000
+            }
+        }
+        let fd = std.sys.Net.accept(listener) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .WouldBlock { fail wire_error() }
+                if !clients.is_empty() {
+                    finish_group(mut broker, mut subs, mut clients, mut pending)?
+                    continue
+                }
+                if !active { std.sys.Clock.sleep(.{ ns: 1000000 }) }
+                continue
+            }
+        }
+        handle_client(mut links,sink,mut broker, mut pubs, mut subs, mut clients, mut pending, move fd)?
+        if clustered && clients.is_empty() { checkpoint(mut broker)? }
+    }
+}
+
+priv fn close_subs(move subs: Vec<std.os.Fd>) needs { std.sys.Net } {
+    loop {
+        match move subs.into_empty() {
+            .Ok(()) => break
+            .Err(rest) => {
+                subs = move rest
+                match move subs.try_pop() {
+                    .Some(fd) => std.sys.Net.close_quiet(move fd)
+                    .None => continue
+                }
+            }
+        }
+    }
+}
+
+// Subscribers never send data. A blocked or short write drops only that peer.
+priv fn sweep(mut subs: Vec<std.os.Fd>, head: Option<u64>) needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    if head is .Some(n) { buf.push_u64_be(n) }
+    let i: u64 = 0
+    while i < subs.len() {
+        let alive = if head.is_some() {
+            ((try std.sys.Net.send_from(subs[i], buf, 0)).ok() ?? 0) == 8
+        } else {
+            std.sys.Net.recv_upto(subs[i], mut buf, 1) catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind == .WouldBlock { i += 1; continue }
+                    0
+                }
+            }
+            false
+        }
+        if alive { i += 1; continue }
+        match move try subs.swap_remove(i) {
+            .Ok(fd) => std.sys.Net.close_quiet(move fd)
+            .Err(_) => return
+        }
+    }
+}
+
+priv fn handle_client(mut links: Vec<Relay>,sink: std.sync.Sink<bloodflow.Incoming>,mut b: Broker, mut pubs: Vec<Publisher>, mut subs: Vec<std.os.Fd>, mut clients: Vec<std.os.Fd>, mut pending: Group, move fd: std.os.Fd)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, http.Client }
+    fails { std.sys.IoError, Corrupt } {
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let budget: u64 = if b.r.members.is_empty() { 1000000000 } else { 100000000 }
+    let bytes = std.bytes.Bytes.new()
+    let deadline = if clients.is_empty() { std.sys.Clock.now() + budget } else { pending.until }
+    if (try fill_frame(fd, mut bytes, deadline,true)) is .Err {
+        if clients.is_empty() { std.sys.Net.close_quiet(move fd); return }
+        {
+            errdefer std.sys.Net.close_quiet(move fd)
+            finish_group(mut b, mut subs, mut clients, mut pending)?
+        }
+        if (try fill_frame(fd, mut bytes, std.sys.Clock.now() + budget,true)) is .Err {
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+    }
+    if is_core(bytes) {
+        bloodflow.transfer(sink,move fd,move bytes)?
+        return
+    }
+    let .Ok(req) = try std.json.decode_bytes<Request>(bytes.view_of()) else {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let commit = req.v == 1 && req.op == "commit" && req.group.is_empty() && !b.r.members.is_empty()
+    let size = if commit { std.json.encode(req.batch).len() } else { 0 }
+    if !clients.is_empty() && (!commit || pending.bytes + size > 262144) {
+        errdefer std.sys.Net.close_quiet(move fd)
+        finish_group(mut b, mut subs, mut clients, mut pending)?
+    }
+    if clients.is_empty() && !b.r.members.is_empty() && req.group.is_empty() && b.r.leader {
+        errdefer std.sys.Net.close_quiet(move fd)
+        tick(mut b)?
+    }
+    if !b.r.members.is_empty() && !b.r.leader && req.v == 1 && req.group.is_empty() &&
+        (commit || req.op == "publisher" || req.op == "subscribe" || req.op == "replay" || req.op == "info") {
+        forward(mut links,b,req,move fd)
+        return
+    }
+    if commit && b.r.leader {
+        if clients.is_empty() { pending.until = std.sys.Clock.now() + 5000000 }
+        stage(mut pending, b.heads, b.records.len(), req, size)
+        clients.push(move fd)
+        return
+    }
+    if req.v == 1 && req.op == "publisher" && req.group.is_empty() && !b.r.members.is_empty() {
+        let available = b.r.leader && pubs.len() < 128
+        let status = if available { "ok" } else { "unavailable" }
+        let ack = Response { v: 1, status, head: b.records.len() }
+        if (try send_frame(fd, std.json.encode(ack), std.sys.Clock.now() + budget)) is .Ok && available {
+            pubs.push(Publisher { fd: move fd, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() })
+        } else { std.sys.Net.close_quiet(move fd) }
+        return
+    }
+    if req.v == 1 && req.op == "subscribe" {
+        sweep(mut subs, .None)
+        let full = subs.len() >= 32 || (!b.r.members.is_empty() && !b.r.leader)
+        let status = if full { "unavailable" } else { "ok" }
+        let ack = Response { v: 1, status, head: b.records.len() }
+        if (try send_frame(fd, std.json.encode(ack), std.sys.Clock.now() + budget)) is .Ok && !full {
+            subs.push(move fd)
+        } else { std.sys.Net.close_quiet(move fd) }
+        return
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let response = dispatch(mut b, req)?
+    if req.op == "commit" && response.status == "ok" { sweep(mut subs, .Some(response.head)) }
+    if (try send_frame(fd, std.json.encode(response), std.sys.Clock.now() + budget)) is .Err { return }
+}

@@ -1,0 +1,144 @@
+namespace bloodstream
+
+priv fn fetch(url: str) -> Vec<u8> needs { http.Client } fails { http.ClientError } {
+    let resp = http.Client.execute(http.ClientRequest.get(url))?.filter_status_ok()?
+    resp.bytes().to_vec()
+}
+
+priv fn upload(url: str, data: Vec<u8>) needs { http.Client } fails { http.ClientError, Corrupt } {
+    let req = http.ClientRequest.put(url).with_bytes_body(data.clone())
+    let _ = http.Client.execute(req)?.filter_status_ok()?
+    if fetch(url)? != data { fail Corrupt {} }
+}
+
+/// Publish the complete checkpoint in one PUT after verifying new objects.
+/// No local eviction until checkpoint read-back and local manifest commit.
+pub fn Stream.archive(mut s: Stream) -> u64
+    needs { std.sys.Fs, http.Client }
+    fails { std.sys.IoError, http.ClientError, Corrupt } {
+    writable(s)?
+    let next = s.state.clone()
+    let paths: Vec<str> = []
+    for seg in mut next.segments {
+        let path = "${s.root}/${segment_key(seg)}"
+        if seg.archived && !std.sys.Fs.exists(path)? { continue }
+        let data = std.sys.Fs.read(path)?
+        if std.hash.crc32c(data) != seg.checksum { fail Corrupt {} }
+        upload("${s.bucket}/${segment_key(seg)}", data)?
+        seg.archived = true
+        paths.push(path)
+    }
+    upload("${s.bucket}/checkpoint.json", std.bytes.of_str(envelope(next)))?
+    s.failed = true
+    save(s.root, next)?
+    s.state = next
+    s.failed = false
+    for path in paths { std.sys.Fs.remove(path)? }
+    paths.len()
+}
+
+/// Verify all referenced bytes before activating an empty directory.
+/// Historical segments stay remote. Only the index and active WAL are installed.
+pub fn restore(root: str, bucket: str) -> Stream
+    needs { std.sys.Fs, http.Client }
+    fails { std.sys.IoError, http.ClientError, Corrupt, std.json.Bad } {
+    if !std.sys.Fs.list(root)?.is_empty() { fail Corrupt {} }
+    let state = parse_index(fetch("$bucket/checkpoint.json")?)?
+    for seg in state.segments {
+        if !seg.archived { fail Corrupt {} }
+        let data = fetch("$bucket/${segment_key(seg)}")?
+        if std.hash.crc32c(data) != seg.checksum { fail Corrupt {} }
+    }
+    initialize(root, state)?
+    Stream { root: root.clone(), bucket: bucket.clone(), state }
+}
+
+priv fn range_read(url: str, offset: u64, length: u64) -> Vec<u8>
+    needs { http.Client } fails { http.ClientError, Corrupt } {
+    let end = offset + length - 1
+    let range = "bytes=$offset-$end"
+    let .Ok(req) = try http.ClientRequest.get(url).with_header("Range", range) else { fail Corrupt {} }
+    let resp = http.Client.execute(req)?.filter_status_ok()?
+    if resp.status != 206 { fail Corrupt {} }
+    resp.bytes().to_vec()
+}
+
+pub struct Replay {
+    pub records: Vec<Record> = [],
+    pub remote_reads: u64 = 0,
+    pub local_reads: u64 = 0,
+}
+
+priv fn Block.relevant(seg: Block, pattern: str, start: u64) -> bool {
+    if seg.last < start { return false }
+    for subject in seg.subjects {
+        if matches(pattern, subject) { return true }
+    }
+    false
+}
+
+priv fn collect(mut result: Replay, records: Vec<Record>, pattern: str, start: u64) {
+    for record in records {
+        if record.sequence >= start && matches(pattern, record.subject) {
+            result.records.push(record.clone())
+        }
+    }
+}
+
+/// Inclusive sequence start. Missing or damaged history fails the entire read.
+pub fn Stream.replay(s: Stream, pattern: str, start: u64 = 1) -> Replay
+    needs { std.sys.Fs, http.Client }
+    fails { InvalidSubject, std.sys.IoError, http.ClientError, Corrupt } {
+    validate(pattern, true)?
+    let result = Replay {}
+    for seg in s.state.segments {
+        if seg.last < start { continue }
+        let path = "${s.root}/${segment_key(seg)}"
+        let remote = seg.archived && !std.sys.Fs.exists(path)?
+        // Merge adjacent matching blocks into a single range.
+        let i: u64 = 0
+        while i < seg.blocks.len() {
+            if !seg.blocks[i].relevant(pattern, start) {
+                i += 1
+                continue
+            }
+            let begin = i
+            let offset = seg.blocks[i].offset
+            let length: u64 = 0
+            while i < seg.blocks.len() && seg.blocks[i].relevant(pattern, start) {
+                length += seg.blocks[i].length
+                i += 1
+            }
+            let data = if remote {
+                result.remote_reads += 1
+                range_read("${s.bucket}/${segment_key(seg)}", offset, length)?
+            } else {
+                result.local_reads += 1
+                let fd = std.sys.Fs.open(path, .Read)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.read_exact_at(fd, offset, length)?
+            }
+            if data.len() != length { fail Corrupt {} }
+            for j in begin..i {
+                let block = seg.blocks[j]
+                let at = block.offset - offset
+                let records = unpack(data[at..at + block.length], block)?
+                collect(mut result, records, pattern, start)
+            }
+        }
+    }
+    collect(mut result, s.state.tail, pattern, start)
+    result
+}
+
+@derive(Copy)
+pub enum ArchiveStatus { Pending, Checkpointed, RetryNeeded }
+
+/// Opt in to automatic archival at each seal. Retry archive, never the committed append.
+pub fn Stream.append_tiered(mut s: Stream, subject: str, payload: str) -> ArchiveStatus
+    needs { std.sys.Fs, http.Client } fails { InvalidSubject, std.sys.IoError } {
+    let _ = s.append(subject, payload)?
+    if !s.state.tail.is_empty() { return .Pending }
+    let count: Option<u64> = try s.archive()
+    if count.is_some() { .Checkpointed } else { .RetryNeeded }
+}

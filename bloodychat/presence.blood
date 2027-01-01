@@ -1,0 +1,216 @@
+namespace bloodychat
+
+// A full, replaceable lease for one room on one web listener. No draft
+// bytes, journal sequence or persistent state cross this connection.
+@derive(std.Json, std.Eq)
+priv struct Pulse {
+    source: u64, room: str, online: Vec<str> = [], typing: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct Update { seq: u64, pulse: Pulse }
+
+priv struct Lease { update: Update, expires: u64 }
+
+priv struct Link {
+    source: u64,
+    seeds: Vec<std.sys.SocketAddr>,
+    index: u64 = 0,
+    port: u64 = 0,
+    retry: u64 = 0,
+    beat: u64 = 0,
+    pong: u64 = 0,
+    rx: std.bytes.Bytes, tx: std.bytes.Bytes,
+    subjects: Vec<str> = [],
+    sent: Vec<Pulse> = [],
+    leases: Vec<Lease> = [],
+}
+
+priv linear struct Bus { fd: Option<std.os.Fd>, link: Link }
+
+priv fn new_bus(seeds: Vec<std.sys.SocketAddr>, source: u64) -> Bus {
+    Bus { fd: .None, link: Link { source, seeds: seeds.clone(),
+        rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() } }
+}
+
+priv fn close_bus(move bus: Bus) needs { std.sys.Net } {
+    let Bus { fd, link } = move bus
+    close_feed(move fd)
+}
+
+priv fn member(chat: Chat, room: str, actor: str) -> bool {
+    let .Some(r) = chat.rooms.get_view(room) else { return false }
+    r.members.contains(actor)
+}
+
+priv fn add_actor(mut pulse: Pulse, name: str, typing: bool) {
+    if !pulse.online.contains(name) { pulse.online.push(name.clone()) }
+    if typing && !pulse.typing.contains(name) { pulse.typing.push(name.clone()) }
+}
+
+priv fn local_state(hub: Hub, now: u64) -> Vec<Pulse> {
+    let rooms: Vec<Pulse> = []
+    for j in 0..hub.peers.len() {
+        let .Some(w) = hub.peers[j].watch.clone() else { continue }
+        if hub.peers[j].closing || !w.signals || !member(hub.chat,w.room,w.actor) { continue }
+        let idx = for i in 0..rooms.len() {
+            if rooms[i].room == w.room { break i }
+        } else {
+            rooms.push(Pulse { source: hub.bus.link.source,room: w.room.clone() })
+            rooms.len()-1
+        }
+        add_actor(mut rooms[idx],w.actor,hub.peers[j].typing_until > now)
+    }
+    rooms
+}
+
+priv fn topic(room: str) -> str { "hb.presence.$room" }
+
+priv fn frame_out(mut link: Link, op: u8, id: u32, name: str, payload: str = "") {
+    if link.tx.len() > 262144 { return }
+    link.tx.push_u32_be((7 + name.len() + payload.len()).to_u32())
+    link.tx.push_byte(op)
+    link.tx.push_byte(name.len().to_u8())
+    link.tx.push_byte(0)
+    link.tx.push_u32_be(id)
+    link.tx.push_str(name)
+    link.tx.push_str(payload)
+}
+
+priv fn announce(mut link: Link, rooms: Vec<Pulse>, now: u64) {
+    let names: Vec<str> = []
+    if rooms.len() > 64 { names.push("hb.presence.*") }
+    else { for room in rooms { names.push(topic(room.room)) } }
+    if names != link.subjects {
+        for i in 0..link.subjects.len() { frame_out(mut link,3,(i+1).to_u32(),"") }
+        for i in 0..names.len() { frame_out(mut link,2,(i+1).to_u32(),names[i]) }
+        link.subjects = names
+    }
+    let periodic = now >= link.beat
+    if periodic {
+        frame_out(mut link,4,0,"")
+        link.beat = now + 1000000000
+    }
+    for i in 0..link.sent.len() {
+        let name = link.sent[i].room.clone()
+        if !(rooms.any { r => r.room == name }) {
+            let empty = Pulse { source: link.source,room: name.clone() }
+            frame_out(mut link,1,0,topic(name),std.json.encode(Update { seq: now,pulse: empty }))
+        }
+    }
+    for room in rooms {
+        if periodic || !link.sent.contains(room) {
+            frame_out(mut link,1,0,topic(room.room),std.json.encode(Update { seq: now,pulse: room.clone() }))
+        }
+    }
+    link.sent = rooms.clone()
+}
+
+priv fn accept_pulse(mut link: Link, frame: [u8], now: u64) {
+    let end = 11 + frame[5].to_u64()
+    if frame[4] != 5 || frame[6] != 0 || end >= frame.len() { return }
+    let .Ok(update) = try std.json.decode_bytes<Update>(frame[end..frame.len()]) else { return }
+    let r = update.pulse
+    if r.source == link.source || r.source == 0 || r.source > 65535 || !token(r.room) ||
+        r.online.len() > 128 || r.typing.len() > 128 ||
+        !std.bytes.eq(frame[11..end],std.bytes.of_str(topic(r.room))) { return }
+    for name in r.online { if !token(name) { return } }
+    let lease = Lease { update: update.clone(),expires: now + 4000000000 }
+    for i in 0..link.leases.len() {
+        let old = link.leases[i].update
+        if old.pulse.room == r.room && old.pulse.source == r.source {
+            if update.seq > old.seq { link.leases[i] = lease }
+            return
+        }
+    }
+    if link.leases.len() < 512 { link.leases.push(lease) }
+}
+
+priv fn exchange_pulses(fd: std.os.Fd, mut link: Link, rooms: Vec<Pulse>, now: u64) -> bool needs { std.sys.Net } {
+    if now - link.pong > 3000000000 { return false }
+    announce(mut link,rooms,now)
+    if link.tx.len() > 262144 { return false }
+    if !link.tx.is_empty() {
+        let n = std.sys.Net.send_from(fd,link.tx,0) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .WouldBlock { return false }
+                0
+            }
+        }
+        link.tx.consume(n)
+    }
+    let got = std.sys.Net.recv_upto(fd,mut link.rx,65536) catch {
+        std.sys.IoError { kind, .. } => return kind == .WouldBlock
+    }
+    if got == 0 { return false }
+    let off: u64 = 0
+    while link.rx.len()-off >= 4 {
+        let n = std.bytes.load_u32_be(link.rx.view_of(),off).to_u64()
+        if n < 7 || n > 32768 { return false }
+        let end = off+4+n
+        if end > link.rx.len() { break }
+        if n == 7 && link.rx.view_of()[off+4] == 6 { link.pong = now }
+        else { accept_pulse(mut link,link.rx.view_range(off,end),now) }
+        off = end
+    }
+    link.rx.consume(off)
+    true
+}
+
+priv fn connect_core(mut bus: Bus, now: u64) needs { std.sys.Net } {
+    let addr = bus.link.seeds[bus.link.index]
+    bus.link.index = (bus.link.index+1) % bus.link.seeds.len()
+    bus.link.retry = now + 300000000
+    let .Ok(fd) = try std.sys.Net.connect(addr,.Some(std.os.Timespec { sec: 0,nsec: 20000000 })) else { return }
+    if (try std.sys.Net.set_nonblocking(fd,true)) is .Err {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    close_feed(std.mem.replace(mut bus.fd,.Some(move fd)))
+    bus.link.pong = now
+    bus.link.beat = 0
+    bus.link.port = addr.port().to_u64()
+    bus.link.subjects.clear()
+    bus.link.sent.clear()
+    bus.link.rx.clear()
+    bus.link.tx.clear()
+}
+
+// Bloodflow loss never stops the Bloodstream session. Local state remains useful.
+priv fn presence(mut hub: Hub, now: u64) needs { std.sys.Net } {
+    let rooms = local_state(hub,now)
+    let i: u64 = 0
+    while i < hub.bus.link.leases.len() {
+        if hub.bus.link.leases[i].expires <= now {
+            if (try hub.bus.link.leases.swap_remove(i)) is .Err { break }
+        } else { i += 1 }
+    }
+    if hub.bus.fd.is_none() && !hub.bus.link.seeds.is_empty() && now >= hub.bus.link.retry {
+        connect_core(mut hub.bus,now)
+    }
+    if hub.bus.fd is .Some(fd) {
+        if !exchange_pulses(fd,mut hub.bus.link,rooms,now) {
+            close_feed(std.mem.replace(mut hub.bus.fd,.None))
+            hub.bus.link.port = 0
+        }
+    }
+    for local in rooms {
+        let combined = local.clone()
+        for lease in hub.bus.link.leases {
+            let other = lease.update.pulse
+            if other.room != local.room { continue }
+            for name in other.online {
+                if member(hub.chat,local.room,name) { add_actor(mut combined,name,other.typing.contains(name)) }
+            }
+        }
+        let json = "{\"presence\":${std.json.encode(combined)},\"core\":${hub.bus.link.port}}"
+        for j in 0..hub.peers.len() {
+            let .Some(w) = hub.peers[j].watch.clone() else { continue }
+            if w.signals && w.room == local.room && combined.online.contains(w.actor) && hub.peers[j].visible != json {
+                hub.peers[j].visible = json.clone()
+                queue(mut hub.peers[j],json)
+                flush(mut hub.peers[j])
+            }
+        }
+    }
+}

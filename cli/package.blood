@@ -1,0 +1,11 @@
+Package {
+ name: "bloodstreamcli"
+ version: "0.1.0"
+ entry: "bloodstreamcli.main"
+ deps: [
+ Dep { name: "bloodflow", caps: [.Net, .Clock, .Scheduler, .Process] }
+ Dep { name: "bloodstream", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+ Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+ Dep { name: "tls", source: .Blood, caps: [.Fs] }
+ ]
+}

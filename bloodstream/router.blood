@@ -1,0 +1,92 @@
+namespace bloodstream
+
+@derive(Copy)
+pub struct InvalidSubject {}
+
+priv fn validate(subject: str, pattern: bool) fails { InvalidSubject } {
+    if subject.is_empty() { fail InvalidSubject {} }
+    let parts = subject.split(".")
+    for i in 0..parts.len() {
+        let token = parts[i]
+        if pattern && (token == "*" || (token == ">" && i + 1 == parts.len())) { continue }
+        if token.is_empty() || token.contains("*") || token.contains(">") ||
+            token.contains(" ") || token.contains("\n") || token.contains("\t") || token.contains("\r") {
+            fail InvalidSubject {}
+        }
+    }
+}
+
+// Both arguments have already been validated. A trailing > consumes at least one token.
+priv fn matches(pattern: str, subject: str) -> bool {
+    let parts = pattern.split(".")
+    let tokens = subject.split(".")
+    for i in 0..parts.len() {
+        if i >= tokens.len() { return false }
+        if parts[i] == ">" { return true }
+        if parts[i] != "*" && parts[i] != tokens[i] { return false }
+    }
+    parts.len() == tokens.len()
+}
+
+priv struct Responder {
+    pattern: str,
+    handler: fn(str, str) -> Option<str>,
+}
+
+pub struct Message { pub subject: str, pub payload: str }
+priv struct Inbox { pattern: str, pending: Vec<Message> = [] }
+
+/// Live inboxes retain deliveries until drained. RPC responders run synchronously.
+pub struct Router {
+    priv responders: Vec<Responder> = [],
+    priv inboxes: Vec<Inbox> = [],
+}
+
+pub fn Router.subscribe(mut r: Router, pattern: str) -> u64 fails { InvalidSubject } {
+    validate(pattern, true)?
+    let id = r.inboxes.len()
+    r.inboxes.push(Inbox { pattern: pattern.clone() })
+    id
+}
+
+pub fn Router.drain(mut r: Router, id: u64) -> Vec<Message> fails { NotFound } {
+    if id >= r.inboxes.len() { fail NotFound {} }
+    std.mem.take(mut r.inboxes[id].pending)
+}
+
+pub fn Router.respond(mut r: Router, pattern: str, handler: fn(str, str) -> Option<str>)
+    fails { InvalidSubject } {
+    validate(pattern, true)?
+    r.responders.push(Responder { pattern: pattern.clone(), handler })
+}
+
+pub fn Router.publish(mut r: Router, subject: str, payload: str) -> u64 fails { InvalidSubject } {
+    validate(subject, false)?
+    let delivered: u64 = 0
+    for sub in mut r.inboxes {
+        if matches(sub.pattern, subject) {
+            sub.pending.push(Message { subject: subject.clone(), payload: payload.clone() })
+            delivered += 1
+        }
+    }
+    delivered
+}
+
+/// Dispatch in registration order until a subscriber replies.
+pub fn Router.request(r: Router, subject: str, payload: str) -> Option<str> fails { InvalidSubject } {
+    validate(subject, false)?
+    for sub in r.responders {
+        if matches(sub.pattern, subject) {
+            if (sub.handler)(subject, payload) is .Some(reply) { return .Some(reply.clone()) }
+        }
+    }
+    .None
+}
+
+/// Append before live delivery so a rejected append cannot leak to subscribers.
+pub fn Router.publish_to(mut r: Router, mut stream: Stream, subject: str, payload: str) -> u64
+    needs { std.sys.Fs } fails { InvalidSubject, std.sys.IoError } {
+    let seq = stream.append(subject, payload)?
+    let _ = r.publish(subject, payload)?
+    seq
+}

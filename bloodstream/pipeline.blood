@@ -1,0 +1,53 @@
+namespace bloodstream
+
+/// A leader-bound publishing session. A transport failure invalidates the
+/// session. Reconcile all outstanding requests before deciding what to retry.
+pub linear struct Pipeline { priv fd: std.os.Fd, priv failed: bool = false }
+
+pub fn open_pipeline(addr: std.sys.SocketAddr, timeout: u64 = 2500000000) -> Pipeline
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + timeout
+    let body = std.json.encode(Request { v: 1, op: "publisher" })
+    let fd = begin_call(addr, body, until, timeout)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let bytes = receive_frame(fd, until)?
+    let .Ok(reply) = try std.json.decode_bytes<Response>(bytes.view_of()) else { fail wire_error() }
+    if reply.v != 1 || reply.status != "ok" { fail wire_error() }
+    Pipeline { fd: move fd }
+}
+
+pub fn Pipeline.close(move p: Pipeline) needs { std.sys.Net } {
+    let Pipeline { fd, failed } = move p
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Send up to 512 independent commits before reading ordered replies.
+/// Limit the encoded window to 1 MiB. A conflict does not cancel later writes.
+pub fn Pipeline.publish(mut p: Pipeline, requests: Vec<Request>, timeout: u64 = 2500000000) -> Vec<Response>
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    if p.failed || requests.is_empty() || requests.len() > 512 { fail wire_error() }
+    let bytes = std.bytes.Bytes.new()
+    for req in requests {
+        if req.v != 1 || req.op != "commit" || !req.group.is_empty() { fail wire_error() }
+        let body = std.json.encode(req)
+        if bytes.len() + 4 + body.len() > 1048576 { fail wire_error() }
+        bytes.push_u32_be(body.len().to_u32())
+        bytes.push_str(body)
+    }
+    let until = std.sys.Clock.now() + timeout
+    p.failed = true
+    send_bytes(p.fd, bytes, until)?
+    let replies: Vec<Response> = []
+    for i in 0..requests.len() {
+        let buf = receive_frame(p.fd, until)?
+        let .Ok(reply) = try std.json.decode_bytes<Response>(buf.view_of()) else { fail wire_error() }
+        if reply.v != 1 || (reply.status != "ok" && reply.status != "invalid" && reply.status != "conflict") {
+            fail wire_error()
+        }
+        if reply.status == "ok" && (reply.first == 0 || reply.head < reply.first ||
+            reply.head - reply.first + 1 != requests[i].batch.len()) { fail wire_error() }
+        replies.push(reply.clone())
+    }
+    p.failed = false
+    replies
+}

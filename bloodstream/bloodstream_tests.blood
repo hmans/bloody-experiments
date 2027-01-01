@@ -1,0 +1,86 @@
+namespace bloodstream
+
+test "single-token and trailing wildcards fan out in order" {
+    let r = Router {}
+    let all = r.subscribe("evt.>")?
+    let posts = r.subscribe("evt.*.post")?
+    assert r.publish("evt", "outside")? == 0
+    assert r.publish("evt.red.post", "first")? == 2
+    assert r.publish("evt.red.thread.post", "second")? == 1
+    let inbox = r.drain(all)?
+    assert inbox.len() == 2
+    assert inbox[1].payload == "second"
+    assert r.drain(all)?.is_empty()
+    assert r.drain(posts)?.len() == 1
+}
+
+test "invalid filters and wildcard publishes are rejected" {
+    let r = Router {}
+    assert (try r.subscribe("a.>.b")) is .Err
+    assert (try r.subscribe("a..b")) is .Err
+    assert (try r.publish("a.*", "")) is .Err
+    assert (try r.publish("", "")) is .Err
+}
+
+test "RPC replies only on matching subjects" {
+    let r = Router {}
+    r.respond("rpc.*", ping)?
+    assert (r.request("rpc.ping", "hi")? ?? "") == "rpc.ping hi"
+    assert r.request("other", "hi")? is .None
+}
+
+test "durable publish recovers sealed and active records" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.create_dir("/db")?
+        let r = Router {}
+        let id = r.subscribe("a.>")?
+        let s = create("/db", "http://local/b", 2)?
+        assert r.publish_to(mut s, "a.x", "one")? == 1
+        assert r.publish_to(mut s, "b.x", "two")? == 2
+        assert r.publish_to(mut s, "a.y", "three")? == 3
+        assert r.drain(id)?.len() == 2
+        let restored = recover("/db", "http://local/b")?
+        let result = restored.replay("a.>", 2)?
+        assert result.records.len() == 1
+        assert result.records[0].sequence == 3
+        assert restored.append("b.z", "four")? == 4
+    }
+}
+
+test "incorrect object readback prevents eviction" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.create_dir("/db")?
+        let s = create("/db", "http://local/b", 1)?
+        let _ = s.append("a", "one")?
+        let key = segment_key(s.state.segments[0])
+        http.ClientStubCtrl.on_put("/b/$key", 200, "")
+        http.ClientStubCtrl.on_get("/b/$key", 200, "bad")
+        let archived: Option<u64> = try s.archive()
+        assert archived is .None
+        assert std.sys.Fs.exists("/db/$key")?
+        assert !s.state.segments[0].archived
+        assert s.replay(">")?.records.len() == 1
+    }
+}
+
+test "failed automatic upload leaves the sealed record committed" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.create_dir("/db")?
+        let s = create("/db", "http://local/b", 2)?
+        assert s.append_tiered("a", "1")? is .Pending
+        assert s.append_tiered("b", "2")? is .RetryNeeded
+        let recovered = recover("/db", "http://local/b")?
+        assert recovered.replay(">")?.records.len() == 2
+    }
+}
+
+test "partial and damaged WAL frames fail closed" {
+    let raw = std.bytes.Bytes.new()
+    frame(mut raw, Record { sequence: 1, subject: "a", payload: "value" })
+    let bytes = raw.into_vec()
+    for n in 1..bytes.len() {
+        assert (try decode_frames(bytes[0..n], 1)) is .Err
+    }
+    bytes[12] ^= 1
+    assert (try decode_frames(bytes, 1)) is .Err
+}

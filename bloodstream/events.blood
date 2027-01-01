@@ -1,0 +1,90 @@
+namespace bloodstream
+
+pub trait Routed { fn topic(event: Self) -> str }
+pub struct Conflict { pub filter: str, pub expected: u64, pub actual: u64 }
+@derive(Copy)
+pub struct BadEvent { pub sequence: u64 }
+pub struct Entry<T> { pub sequence: u64, pub subject: str, pub event: T }
+
+/// A single writer owns the stream. History is indexed once on open.
+pub struct Events<T> {
+    priv stream: Stream,
+    priv history: Vec<Entry<T>>,
+    priv heads: Map<str, u64>,
+}
+
+pub fn typed<T: std.Json + std.Clone + Routed>(move stream: Stream) -> Events<T>
+    needs { std.sys.Fs, http.Client }
+    fails { std.sys.IoError, http.ClientError, InvalidSubject, Corrupt, BadEvent } {
+    let replay = stream.replay(">")?
+    let history: Vec<Entry<T>> = []
+    let heads: Map<str, u64> = Map.new()
+    for r in replay.records {
+        let sequence = r.sequence
+        let .Ok(event) = try std.json.decode<T>(r.payload) else { fail BadEvent { sequence } }
+        if event.topic() != r.subject { fail BadEvent { sequence } }
+        heads.insert(r.subject.clone(), sequence)
+        history.push(Entry { sequence, subject: r.subject.clone(), event: event.clone() })
+    }
+    Events { stream, history, heads }
+}
+
+pub fn Events.revision<T>(log: Events<T>, filter: str) -> u64 fails { InvalidSubject } {
+    last_matching(log.heads, filter)?
+}
+
+priv fn last_matching(heads: Map<str, u64>, filter: str) -> u64 fails { InvalidSubject } {
+    validate(filter, true)?
+    if !filter.contains("*") && !filter.contains(">") { return heads.lookup(filter) ?? 0 }
+    let latest: u64 = 0
+    for name in heads.keys_view() {
+        if matches(filter, name) {
+            let seq = heads.lookup(name) ?? 0
+            if seq > latest { latest = seq }
+        }
+    }
+    latest
+}
+
+pub fn Events.read<T: std.Clone>(log: Events<T>, filter: str, start: u64 = 1) -> Vec<Entry<T>>
+    fails { InvalidSubject } {
+    validate(filter, true)?
+    let out: Vec<Entry<T>> = []
+    // History is contiguous and 1-based. Skip the prefix on incremental reads.
+    let offset = if start == 0 { 0 } else { start - 1 }
+    if offset >= log.history.len() { return out }
+    for i in offset..log.history.len() {
+        let item = log.history[i]
+        if matches(filter, item.subject) { out.push(item.clone()) }
+    }
+    out
+}
+
+/// Expected is the last stream sequence matching filter, or zero for a new scope.
+pub fn Events.commit<T: std.Json + std.Clone + Routed>(mut log: Events<T>, filter: str, expected: u64, batch: Vec<T>) -> u64
+    needs { std.sys.Fs } fails { InvalidSubject, Conflict, std.sys.IoError } {
+    writable(log.stream)?
+    if batch.is_empty() { fail InvalidSubject {} }
+    let actual = log.revision(filter)?
+    if actual != expected { fail Conflict { filter: filter.clone(), expected, actual } }
+    let records: Vec<Record> = []
+    for event in batch {
+        let subject = event.topic()
+        validate(subject, false)?
+        if !matches(filter, subject) { fail InvalidSubject {} }
+        let sequence = log.history.len() + records.len() + 1
+        records.push(Record { sequence, subject: subject.clone(), payload: std.json.encode(event) })
+    }
+    commit_records(mut log.stream, records)?
+    for i in 0..records.len() {
+        let r = records[i]
+        log.heads.insert(r.subject.clone(), r.sequence)
+        log.history.push(Entry { sequence: r.sequence, subject: r.subject.clone(), event: batch[i].clone() })
+    }
+    log.history.len()
+}
+
+pub fn Events.archive<T>(mut log: Events<T>) -> u64
+    needs { std.sys.Fs, http.Client } fails { std.sys.IoError, http.ClientError, Corrupt } {
+    log.stream.archive()?
+}

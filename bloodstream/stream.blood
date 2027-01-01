@@ -1,0 +1,169 @@
+namespace bloodstream
+
+@derive(std.Json)
+pub struct Record {
+    pub sequence: u64,
+    pub subject: str,
+    pub payload: str,
+}
+
+@derive(std.Json)
+priv struct Segment {
+    first: u64,
+    last: u64,
+    blocks: Vec<Block>,
+    checksum: u32,
+    archived: bool,
+}
+
+// Only remote checkpoints include the tail. Locally it lives in the WAL.
+@derive(std.Json)
+priv struct Manifest {
+    version: u64 = 2,
+    width: u64,
+    segments: Vec<Segment>,
+    tail: Vec<Record>,
+}
+
+@derive(std.Json)
+priv struct Envelope { data: str, checksum: u32 }
+
+@derive(Copy)
+pub struct Corrupt {}
+
+pub struct Stream {
+    priv failed: bool = false,
+    pub cleanup_pending: bool = false,
+    priv root: str,
+    priv bucket: str,
+    priv state: Manifest,
+}
+
+priv fn crc(data: str) -> u32 {
+    std.hash.crc32c(std.bytes.of_str(data))
+}
+
+priv fn envelope(state: Manifest) -> str {
+    let data = std.json.encode(state)
+    let checksum = crc(data)
+    std.json.encode(Envelope { data, checksum })
+}
+
+priv fn save(root: str, state: Manifest) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let index = state.clone()
+    index.tail.clear()
+    let encoded = envelope(index)
+    std.sys.Fs.write_durable("$root/manifest.json", std.bytes.of_str(encoded), .Stable)?
+}
+
+/// Reserve an exclusive directory and an object prefix for each stream.
+pub fn create(root: str, bucket: str, width: u64) -> Stream
+    needs { std.sys.Fs } fails { std.sys.IoError, Corrupt } {
+    if width == 0 || std.sys.Fs.exists("$root/manifest.json")? { fail Corrupt {} }
+    for file in std.sys.Fs.list(root)? {
+        if file.name.ends_with(".wal") || file.name.ends_with(".seg") { fail Corrupt {} }
+    }
+    let state = Manifest { width, segments: [], tail: [] }
+    initialize(root, state)?
+    Stream { root: root.clone(), bucket: bucket.clone(), state }
+}
+
+pub fn recover(root: str, bucket: str) -> Stream
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Corrupt } {
+    if std.sys.Fs.exists("$root/r3.json")? { fail Corrupt {} }
+    recover_files(root, bucket)?
+}
+
+priv fn recover_files(root: str, bucket: str) -> Stream
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Corrupt } {
+    let state = parse_index(std.sys.Fs.read("$root/manifest.json")?)?
+    let first = state.segments.len() * state.width + 1
+    state.tail = decode_frames(std.sys.Fs.read("$root/$first.wal")?, first)?
+    if state.tail.len() >= state.width { fail Corrupt {} }
+    Stream { root: root.clone(), bucket: bucket.clone(), state }
+}
+
+priv fn parse_index(bytes: [u8]) -> Manifest fails { std.json.Bad, Corrupt } {
+    let env = std.json.decode_bytes<Envelope>(bytes)?
+    if crc(env.data) != env.checksum { fail Corrupt {} }
+    let state = std.json.decode<Manifest>(env.data)?
+    if state.version != 2 || state.width == 0 || state.tail.len() >= state.width { fail Corrupt {} }
+    let first: u64 = 1
+    for seg in state.segments {
+        if seg.first != first || seg.last != first + state.width - 1 { fail Corrupt {} }
+        let offset: u64 = 0
+        for block in seg.blocks {
+            if block.first != first || block.offset != offset || block.length == 0 ||
+                block.last < first || block.last > seg.last { fail Corrupt {} }
+            offset += block.length
+            first = block.last + 1
+        }
+        if first != seg.last + 1 { fail Corrupt {} }
+    }
+    for record in state.tail {
+        if record.sequence != first { fail Corrupt {} }
+        first += 1
+    }
+    state
+}
+
+priv fn initialize(root: str, state: Manifest) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first = state.segments.len() * state.width + 1
+    let out = std.bytes.Bytes.new()
+    for r in state.tail { frame(mut out, r) }
+    std.sys.Fs.write_durable("$root/$first.wal", out.view_of(), .Stable)?
+    save(root, state)?
+}
+
+priv fn segment_key(s: Segment) -> str {
+    "${s.first}-${s.last}-${s.checksum}.seg"
+}
+
+priv fn writable(s: Stream) fails { std.sys.IoError } {
+    if s.failed { fail std.sys.IoError { kind: .Invalid, path: "reopen stream" } }
+}
+
+priv fn seal(root: str, mut state: Manifest) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let blocks: Vec<Block> = []
+    let data = pack(state.tail, mut blocks)
+    let first = state.tail[0].sequence
+    let seg = Segment { first, last: first + state.width - 1, blocks,
+        checksum: std.hash.crc32c(data), archived: false }
+    std.sys.Fs.write_durable("$root/${segment_key(seg)}", data, .Stable)?
+    state.segments.push(seg)
+    state.tail.clear()
+}
+
+// A tail-only batch replaces one WAL. A crossing batch publishes staged files
+// with one manifest switch. A failed sync can have an uncertain outcome.
+priv fn commit_records(mut s: Stream, records: Vec<Record>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    writable(s)?
+    let first = s.state.segments.len() * s.state.width + 1
+    let wal = "${s.root}/$first.wal"
+    let next = s.state.clone()
+    s.failed = true
+    for r in records {
+        next.tail.push(r.clone())
+        if next.tail.len() == next.width { seal(s.root, mut next)? }
+    }
+    if next.segments.len() == s.state.segments.len() {
+        let bytes = std.bytes.Bytes.new()
+        for r in next.tail { frame(mut bytes, r) }
+        std.sys.Fs.write_durable(wal, bytes.view_of(), .Stable)?
+    } else {
+        initialize(s.root, next)?
+        if (try std.sys.Fs.remove(wal)) is .Err { s.cleanup_pending = true }
+    }
+    s.state = next
+    s.failed = false
+}
+
+pub fn Stream.append(mut s: Stream, subject: str, payload: str) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError, InvalidSubject } {
+    validate(subject, false)?
+    let sequence = s.state.segments.len() * s.state.width + s.state.tail.len() + 1
+    let record = Record { sequence, subject: subject.clone(), payload: payload.clone() }
+    commit_records(mut s, [record])?
+    sequence
+}

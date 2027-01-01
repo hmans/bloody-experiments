@@ -1,0 +1,159 @@
+namespace bloodstream
+
+// A publisher is a commit-only connection. Keep its position stable from
+// admission through reply routing. Compact the list only between proposals.
+priv linear struct Publisher {
+    fd: std.os.Fd,
+    rx: std.bytes.Bytes,
+    tx: std.bytes.Bytes,
+    offset: u64 = 0,
+    since: u64 = 0,
+    closing: bool = false,
+}
+
+priv fn drop_publisher(move p: Publisher) needs { std.sys.Net } {
+    let Publisher { fd, rx, tx, offset, since, closing } = move p
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn disconnect_all(mut pubs: Vec<Publisher>) needs { std.sys.Net } {
+    while !pubs.is_empty() {
+        match move pubs.try_pop() {
+            .Some(p) => drop_publisher(move p)
+            .None => break
+        }
+    }
+}
+
+priv fn shutdown_publishers(move pubs: Vec<Publisher>) needs { std.sys.Net } {
+    loop {
+        match move pubs.into_empty() {
+            .Ok(()) => break
+            .Err(rest) => {
+                pubs = move rest
+                disconnect_all(mut pubs)
+            }
+        }
+    }
+}
+
+priv fn flush_publisher(mut p: Publisher) needs { std.sys.Net } {
+    if p.tx.is_empty() { return }
+    let sent = std.sys.Net.send_from(p.fd, p.tx, 0) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .WouldBlock { p.closing = true; p.tx.clear() }
+            return
+        }
+    }
+    p.tx.consume(sent)
+}
+
+// Read at most one chunk per turn. Leave further bytes in TCP while any
+// previous replies are outstanding. Partial inputs and stuck outputs expire.
+priv fn poll_publisher(mut p: Publisher, now: u64) -> bool needs { std.sys.Net } {
+    if !p.tx.is_empty() && now - p.since > 2000000000 { return false }
+    flush_publisher(mut p)
+    if !p.tx.is_empty() { return true }
+    if p.closing { return false }
+    // Do not charge a complete frame for time spent waiting for admission.
+    // Start a fresh deadline for any fragment behind the previous group.
+    if p.offset > 0 {
+        p.rx.consume(p.offset)
+        p.offset = 0
+        p.since = now
+    }
+    if p.rx.is_empty() { p.since = 0 }
+    if p.rx.len() >= 4 && p.rx.len() >= 4 + std.bytes.load_u32_be(p.rx.view_of(), 0).to_u64() {
+        return true
+    }
+    if p.since != 0 && now - p.since > 2000000000 { return false }
+    let space = 1048580 - p.rx.len()
+    let n = std.sys.Net.recv_upto(p.fd, mut p.rx, if space > 262144 { 262144 } else { space }) catch {
+        std.sys.IoError { kind, .. } => return kind == .WouldBlock
+    }
+    if n > 0 && p.since == 0 { p.since = now }
+    n > 0
+}
+
+@derive(Copy)
+priv enum Admission { Wait, Added, Full }
+
+priv fn admit(mut p: Publisher, b: Broker, mut group: Group) -> Admission {
+    if p.closing || !p.tx.is_empty() || p.rx.len() - p.offset < 4 { return .Wait }
+    let size = std.bytes.load_u32_be(p.rx.view_of(), p.offset).to_u64()
+    if size == 0 || size > 1048576 { p.closing = true; return .Wait }
+    let start = p.offset + 4
+    if start + size > p.rx.len() { return .Wait }
+    let .Ok(req) = try std.json.decode_bytes<Request>(p.rx.view_of()[start..start + size]) else {
+        p.closing = true
+        return .Wait
+    }
+    if req.v != 1 || req.op != "commit" || !req.group.is_empty() { p.closing = true; return .Wait }
+    let bytes = std.json.encode(req.batch).len()
+    if !group.replies.is_empty() && group.bytes + bytes > 262144 { return .Full }
+    stage(mut group, b.heads, b.records.len(), req, bytes)
+    p.offset = start + size
+    .Added
+}
+
+priv fn pump_publishers(mut pubs: Vec<Publisher>, mut cursor: u64, mut b: Broker, mut subs: Vec<std.os.Fd>) -> bool
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, http.Client } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    let i: u64 = 0
+    while i < pubs.len() {
+        if poll_publisher(mut pubs[i], now) { i += 1; continue }
+        match move try pubs.swap_remove(i) {
+            .Ok(p) => drop_publisher(move p)
+            .Err(_) => fail wire_error()
+        }
+    }
+    if pubs.is_empty() { return false }
+    // Give concurrent senders one short chance to join a partially filled
+    // round. A lone connection or a full window never incurs this wait.
+    let ready: u64 = 0
+    let buffered: u64 = 0
+    for j in 0..pubs.len() {
+        if !pubs[j].rx.is_empty() && pubs[j].tx.is_empty() {
+            ready += 1
+            buffered += pubs[j].rx.len()
+        }
+    }
+    if ready > 0 && ready < pubs.len() && buffered < 65536 {
+        std.sys.Clock.sleep(.{ ns: 1000000 })
+        let again = std.sys.Clock.now()
+        for j in 0..pubs.len() {
+            if pubs[j].rx.is_empty() && !poll_publisher(mut pubs[j], again) { pubs[j].closing = true }
+        }
+    }
+    let group = Group {}
+    let targets: Vec<u64> = []
+    let skipped: u64 = 0
+    cursor = cursor % pubs.len()
+    while skipped < pubs.len() && targets.len() < 512 && group.bytes < 262144 {
+        let index = cursor
+        let result = admit(mut pubs[index], b, mut group)
+        if result is .Full { break }
+        cursor = (cursor + 1) % pubs.len()
+        if result is .Added {
+            targets.push(index)
+            skipped = 0
+        } else { skipped += 1 }
+        if !targets.is_empty() && std.sys.Clock.now() - now >= 5000000 { break }
+    }
+    if targets.is_empty() { return false }
+    if !choose_group(mut b, mut subs, group)? {
+        disconnect_all(mut pubs)
+        return true
+    }
+    let sent_at = std.sys.Clock.now()
+    for j in 0..targets.len() {
+        let idx = targets[j]
+        let reply = std.json.encode(group.replies[j])
+        pubs[idx].tx.push_u32_be(reply.len().to_u32())
+        pubs[idx].tx.push_str(reply)
+        pubs[idx].since = sent_at
+    }
+    for j in 0..pubs.len() { flush_publisher(mut pubs[j]) }
+    checkpoint(mut b)?
+    true
+}

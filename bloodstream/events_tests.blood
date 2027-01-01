@@ -1,0 +1,74 @@
+namespace bloodstream
+
+@derive(std.Json)
+priv struct Fact { topic: str, value: u64 }
+impl Routed for Fact { fn topic(f: Self) -> str { f.topic.clone() } }
+priv fn fact(value: u64) -> Fact { Fact { topic: "a.$value", value } }
+
+test "scoped conflict and invalid batch have no effect" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.create_dir("/db")?
+        let log = typed<Fact>(create("/db", "http://local/b", 5)?)?
+        assert log.commit("a.>", 0, [fact(1), fact(2)])? == 2
+        let other = Fact { topic: "b.x", value: 3 }
+        assert log.commit("b.>", 0, [other.clone()])? == 3
+        assert log.revision("a.*")? == 2
+        let stale: Option<u64> = try log.commit("a.>", 1, [fact(4)])
+        let invalid: Option<u64> = try log.commit("a.>", 2, [fact(4), other])
+        let empty: Option<u64> = try log.commit("a.>", 2, [])
+        assert stale.is_none() && invalid.is_none() && empty.is_none()
+        let reopened = typed<Fact>(recover("/db", "http://local/b")?)?
+        assert reopened.revision(">")? == 3
+        assert reopened.commit("a.>", 2, [fact(4), fact(5)])? == 5
+    }
+}
+
+test "batch spans segments and a tail, then reopens" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.create_dir("/db")?
+        let log = typed<Fact>(create("/db", "http://local/b", 2)?)?
+        assert log.commit("a.>", 0, [fact(1)])? == 1
+        assert log.commit("a.>", 1, [fact(2),fact(3),fact(4),fact(5)])? == 5
+        let reopened = typed<Fact>(recover("/db", "http://local/b")?)?
+        let entries = reopened.read("a.*", 2)?
+        assert entries.len() == 4 && entries[3].event.value == 5
+        assert reopened.revision("a.2")? == 2
+    }
+}
+
+test "failed manifest staging leaves only the original batch and blocks writes" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.create_dir("/db")?
+        let log = typed<Fact>(create("/db", "http://local/b", 2)?)?
+        let _ = log.commit("a.>", 0, [fact(1)])?
+        std.sys.Fs.create_dir("/db/5.wal")?
+        let failed: Option<u64> = try log.commit("a.>", 1, [fact(2),fact(3),fact(4)])
+        assert failed.is_none()
+        let retry: Option<u64> = try log.commit("a.>", 1, [fact(2)])
+        assert retry.is_none()
+        let reopened = typed<Fact>(recover("/db", "http://local/b")?)?
+        assert reopened.revision(">")? == 1
+    }
+}
+
+test "typed replay rejects mismatched event subjects" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.create_dir("/db")?
+        let raw = create("/db", "http://local/b", 2)?
+        let _ = raw.append("b.wrong", std.json.encode(fact(1)))?
+        let result: Option<Events<Fact>> = try typed<Fact>(raw)
+        assert result.is_none()
+    }
+}
+
+test "missing manifest cannot cause reinitialization over a WAL" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/db")?
+        let raw = create("/db", "", 4)?
+        let _ = raw.append("room.a", "keep")?
+        std.sys.Fs.remove("/db/manifest.json")?
+        let second: Option<Stream> = try create("/db", "", 4)
+        assert second.is_none()
+        assert !std.sys.Fs.read("/db/1.wal")?.is_empty()
+    }
+}

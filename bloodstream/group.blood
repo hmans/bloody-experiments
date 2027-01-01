@@ -1,0 +1,73 @@
+namespace bloodstream
+
+// Prepared responses depend on the speculative prefix. Release none of
+// them (even conflicts) until the whole proposal has a durable majority.
+priv struct Group {
+    writes: Vec<Write> = [],
+    heads: Map<str, u64> = Map.new(),
+    replies: Vec<Response> = [],
+    bytes: u64 = 0,
+    until: u64 = 0,
+}
+
+priv fn check_commit(heads: Map<str, u64>, pending: Group, base: u64, req: Request) -> Response {
+    let head = base + pending.writes.len()
+    let bad = Response { v: 1, status: "invalid", head }
+    if req.batch.is_empty() || req.batch.len() > 128 || req.filter.len() > 256 { return bad }
+    let .Ok(staged) = try last_matching(pending.heads, req.filter) else { return bad }
+    let actual = if staged > 0 { staged } else {
+        let .Ok(seq) = try last_matching(heads, req.filter) else { return bad }
+        seq
+    }
+    if actual != req.expected || (req.cursor ?? head) != head {
+        return Response { v: 1, status: "conflict", head, actual }
+    }
+    for item in req.batch {
+        if item.subject.len() > 256 || item.payload.len() > 65536 ||
+            (try validate(item.subject, false)) is .Err || !matches(req.filter, item.subject) {
+            return bad
+        }
+    }
+    Response { v: 1, status: "ok", first: head + 1, head: head + req.batch.len() }
+}
+
+priv fn stage(mut pending: Group, heads: Map<str, u64>, base: u64, req: Request, bytes: u64) {
+    let reply = if bytes > 900000 {
+        Response { v: 1, status: "invalid", head: base + pending.writes.len() }
+    } else { check_commit(heads, pending, base, req) }
+    if reply.status == "ok" {
+        for item in req.batch {
+            pending.writes.push(item.clone())
+            pending.heads.insert(item.subject.clone(), base + pending.writes.len())
+        }
+    }
+    pending.bytes += bytes
+    pending.replies.push(reply)
+}
+
+priv fn choose_group(mut b: Broker, mut subs: Vec<std.os.Fd>, pending: Group) -> bool
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, http.Client } fails { std.sys.IoError } {
+    if pending.writes.is_empty() { return true }
+    if !propose(mut b, pending.writes)? { return false }
+    sweep(mut subs, .Some(b.records.len()))
+    true
+}
+
+priv fn finish_group(mut b: Broker, mut subs: Vec<std.os.Fd>, mut clients: Vec<std.os.Fd>, mut pending: Group)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, http.Client } fails { std.sys.IoError } {
+    if clients.is_empty() { return }
+    if choose_group(mut b, mut subs, pending)? {
+        let deadline = std.sys.Clock.now() + 100000000
+        for i in 0..clients.len() {
+            if (try send_frame(clients[i], std.json.encode(pending.replies[i]), deadline)) is .Err { continue }
+        }
+    }
+    while !clients.is_empty() {
+        match move clients.try_pop() {
+            .Some(fd) => std.sys.Net.close_quiet(move fd)
+            .None => break
+        }
+    }
+    pending = Group {}
+    checkpoint(mut b)?
+}

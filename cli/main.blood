@@ -1,0 +1,7 @@
+namespace bloodstreamcli
+pub fn main() fails { std.sys.IoError, http.ClientError, bloodstream.Corrupt, bloodstream.BadEvent, bloodstream.Conflict, bloodstream.InvalidSubject, NotFound, std.json.Bad } {
+    let cfg = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 0 }
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.DnsLookup, http.Client.Reactor(cfg) } {
+        bloodstream.demo(std.os.args())?
+    }
+}

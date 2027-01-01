@@ -1,0 +1,24 @@
+namespace bloodstreamcli.pipeline
+
+// Smoke test against the empty R3 stream created by pipeline_test.py.
+pub fn main() needs { std.sys.Net, std.sys.Clock, std.sys.Env }
+    fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    let pipe = bloodstream.open_pipeline(std.sys.SocketAddr.parse(args[0])?)?
+    defer bloodstream.Pipeline.close(move pipe)
+    let batch: Vec<bloodstream.Request> = []
+    for i in 0..128 {
+        let subject = "native.$i"
+        batch.push(bloodstream.Request { v: 1, op: "commit", filter: subject.clone(),
+            batch: [bloodstream.Write { subject, payload: "first" }] })
+    }
+    for n in 0..2 {
+        let replies = pipe.publish(batch)?
+        for i in 0..128 {
+            if replies[i].status != "ok" || replies[i].head != n * 128 + i + 1 {
+                fail std.sys.IoError { kind: .Invalid, path: "pipeline response" }
+            }
+            batch[i].expected = replies[i].head
+        }
+    }
+}
