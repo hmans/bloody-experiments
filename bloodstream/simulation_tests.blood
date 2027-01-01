@@ -8,6 +8,7 @@ priv struct Schedule {
     nodes: Vec<Broker> = [],
     late: Vec<Late> = [],
     cut: u16 = 0,
+    status_only: bool = false, // Allow status probes through the cut.
     sender: u16 = 0,
     lose_replies: bool = false,
     noisy: bool = false,
@@ -28,7 +29,8 @@ priv fn arrive(mut b: Broker, req: Request) -> Response
 
 priv fn deliver(mut s: Schedule, port: u16, req: Request) -> Option<Response>
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    if s.cut == s.sender || s.cut == port { return .None }
+    if s.cut == s.sender { return .None }
+    if s.cut == port && (!s.status_only || req.op != "status") { return .None }
     let fault = if s.noisy { s.tape.pick(10) } else { 9 }
     if fault == 0 { return .None }
     if fault == 1 { s.late.push(Late { port, req: req.clone() }); return .None }
@@ -187,7 +189,6 @@ priv fn settle(mut s: Schedule, mut chosen: Vec<str>, marker: u64, seed: u64 = 0
     let start = std.sys.Clock.now()
     let decision: u64 = 0
     let wrote = false
-    // Seed 9712 needs more than 5 s as competing ballots catch up.
     for _ in 0..200 {
         std.sys.Clock.sleep(.{ ns: 50000000 })
         for i in 0..3 {
@@ -269,6 +270,43 @@ test "R3 simulation" (seed: u64) {
         settle(mut s, mut chosen, 107, seed)?
         s.cut = 0
         settle(mut s, mut chosen, 108, seed)?
+    }
+}
+
+test "R3 candidate clears an isolated follower's promise on the first attempt" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, http.Client.Stub(.empty()), MemoryPeers } {
+        std.sim.Env.seed(1)
+        let s = Schedule { cut: 1112 }
+        for i in 0..3 { s.nodes.push(reboot(i, true)?) }
+        std.sim.Env.advance_ns(750000000)
+        assert !turn(mut s, 1, 1)?
+        let promised = s.nodes[1].r.vote.promised
+        assert promised > 3 && s.nodes[0].r.vote.promised == 0
+        s.cut = 1113
+        assert turn(mut s, 0, 2)?
+        assert s.nodes[0].r.vote.promised > promised
+        assert s.nodes[1].r.vote.accepted == s.nodes[0].r.vote.promised
+    }
+}
+
+test "R3 healthy pair recovers while an advanced follower answers only status" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, http.Client.Stub(.empty()), MemoryPeers } {
+        std.sim.Env.seed(1)
+        let s = Schedule {}
+        let chosen: Vec<str> = []
+        for i in 0..3 { s.nodes.push(reboot(i, true)?) }
+        std.sim.Env.advance_ns(900000000)
+        assert turn(mut s, 2, 1)?
+        inspect_nodes(s, mut chosen)
+        // Only the former leader learned the group. The pair must recover
+        // it from stable accepts without waiting for that follower to run.
+        step_down(mut s.nodes[2].r)
+        assert s.nodes[2].r.history.len() == 1
+        assert s.nodes[0].r.history.is_empty() && s.nodes[1].r.history.is_empty()
+        s.cut = 1113
+        s.status_only = true
+        settle(mut s, mut chosen, 2)?
+        assert chosen.len() == 2
     }
 }
 

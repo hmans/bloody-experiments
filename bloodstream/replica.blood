@@ -321,15 +321,19 @@ priv fn tick(mut b: Broker) needs { Peers, std.sys.Net, std.sys.Clock, std.sys.F
     } else {
         // A paused follower should not start a higher ballot just because
         // its own clock advanced while another majority stayed healthy.
+        let high = if b.r.seen > b.r.vote.promised { b.r.seen } else { b.r.vote.promised }
         for i in 0..3 {
             if i + 1 == b.r.vote.id { continue }
-            if (try Peers.rpc(b.r.members[i], Request { v: 1, op: "status" }, 150000000)) is .Ok(other) && other.status == "leader" &&
+            let .Ok(other) = try Peers.rpc(b.r.members[i], Request { v: 1, op: "status" }, 150000000) else { continue }
+            // Skip ballots already promised by a follower. A status reply
+            // neither counts as a vote nor entitles a follower to delay us.
+            if other.status == "follower" && other.ballot > high { high = other.ballot }
+            if other.status == "leader" &&
                 other.ballot >= b.r.vote.promised && other.slot >= b.r.history.len() + 1 {
                 step_down(mut b.r)
                 return
             }
         }
-        let high = if b.r.seen > b.r.vote.promised { b.r.seen } else { b.r.vote.promised }
         b.r.vote.promised = (high / 3 + 1) * 3 + b.r.vote.id - 1
         persist(b.stream.root, b.r.vote)?
         let result = round_trip(mut b.r, "prepare", [])
