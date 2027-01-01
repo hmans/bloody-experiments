@@ -1,0 +1,306 @@
+namespace bloodstream
+
+@derive(Copy)
+priv enum Fault { Clean, Reject, Lost, Delay }
+
+priv struct Object {
+    tag: str,
+    bytes: Vec<u8>,
+}
+
+priv struct Bucket {
+    objects: Map<str,Object> = Map.new(),
+    serial: u64 = 0,
+    fault: Fault = .Clean,
+    head: bool = false,
+    race: bool = false,
+    delayed: Vec<http.ClientRequest> = [],
+    body: Vec<u8> = [],
+    conflicts: u64 = 0,
+}
+
+priv fn is_head(req: http.ClientRequest) -> bool {
+    req.url == "http://sim/r3-head.json"
+}
+
+// Evaluate conditions at delivery, including for requests whose caller died.
+priv fn put(mut b: Bucket, req: http.ClientRequest) -> u16 {
+    let old: Option<Object> = try b.objects.get(req.url)
+    let create = req.headers.get("if-none-match") ?? ""
+    let replace = req.headers.get("if-match") ?? ""
+    assert (create == "*" && replace.is_empty()) ||
+        (is_head(req) && create.is_empty() && !replace.is_empty())
+    let matches_tag = match old {
+        .Some(obj) => replace == obj.tag,
+        .None => create == "*",
+    }
+    if !matches_tag {
+        b.conflicts += 1
+        return 412
+    }
+    let .Bytes { data } = req.body else { assert false; return 400 }
+    b.serial += 1
+    b.objects.insert(req.url.clone(), Object { tag: "\"${b.serial}\"", bytes: data.clone() })
+    200
+}
+
+priv fn serve_object(mut b: Bucket, req: http.ClientRequest) -> http.ClientResponse {
+    if req.method is .Get {
+        let .Ok(obj) = try b.objects.get(req.url) else { return http.ClientResponse { status: 404 } }
+        let headers = http.ClientHeaders.new()
+        assert (try headers.set("etag", obj.tag)) is .Ok
+        b.body = obj.bytes.clone()
+        return http.ClientResponse { status: 200, headers }
+    }
+    assert req.method is .Put
+    let fault = Fault.Clean
+    if b.head == is_head(req) { std.mem.swap(mut fault, mut b.fault) }
+    if fault is .Reject { return http.ClientResponse { status: 503 } }
+    if fault is .Delay {
+        b.delayed.push(req.clone())
+        return http.ClientResponse { status: 0 }
+    }
+    if b.race && is_head(req) {
+        b.race = false
+        let .Ok(old) = try b.delayed.pop() else { assert false; return http.ClientResponse { status: 500 } }
+        assert is_head(old) && put(mut b, old) == 200
+        assert put(mut b, req) == 412
+        return http.ClientResponse { status: 412 }
+    }
+    let status = put(mut b, req)
+    http.ClientResponse { status: if fault is .Lost { 0 } else { status } }
+}
+
+priv service StorageLab {
+    fn exchange(mut b: Bucket)
+}
+
+// One synchronous HTTP call at a time. No fallback to a live transport.
+priv layer MemoryS3: http.Client, StorageLab {
+    let state: std.sync.Shared<std.sync.Mutex<Bucket>> = std.sync.Shared.new_mutex<Bucket>(Bucket {})
+    let cap: http.BodyMintCap = http.next_client_issuer()
+    fn exchange(mut b: Bucket) {
+        std.sync.Shared.with_mutex<Bucket, ()>(state) { mut other =>
+            std.mem.swap(mut b, mut other)
+        }
+    }
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let resp = http.ClientResponse { status: 0 }
+        std.sync.Shared.with_mutex<Bucket, ()>(state) { mut b =>
+            resp = serve_object(mut b, req)
+        }
+        if resp.status == 0 {
+            fail http.ClientError.Request { method: req.method, url: req.url.clone(),
+                kind: .Transport { detail: "missing PUT reply" } }
+        }
+        http.OpenedResponse.new(resp.status, resp.headers.clone(), http.BodyHandle.mint(cap, 0, 1))
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        assert http.BodyHandle.parts(cap, handle).is_some()
+        let chunk = http.ClientBodyChunk { done: true }
+        std.sync.Shared.with_mutex<Bucket, ()>(state) { mut b =>
+            assert b.body.len() <= max_bytes
+            std.mem.swap(mut chunk.data, mut b.body)
+        }
+        chunk
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        assert http.BodyHandle.unpack(cap, move handle).is_some()
+    }
+    fn execute_all(_reqs: [http.ClientRequest], _limit: u64) -> Vec<Result<http.ClientResponse,http.ClientError>> {
+        assert false
+        []
+    }
+}
+
+// IDs are issued once, in increasing order. The client knows both writes
+// for each ID (turn stages x/id.0 and x/id.1). Never learn expectations
+// from recovered bytes, replica votes or the catalog.
+priv struct Ledger {
+    ack: Vec<u64> = [],
+    unknown: Vec<u64> = [],
+    published: Vec<u64> = [],
+}
+
+priv fn intact(b: Broker, log: Ledger) -> bool {
+    if b.r.history.len() != log.published.len() || b.records.len() != 2 * log.published.len() { return false }
+    let previous: u64 = 0
+    let acknowledged: u64 = 0
+    for i in 0..log.published.len() {
+        let id = log.published[i]
+        if id <= previous || b.r.history[i].len() != 2 { return false }
+        previous = id
+        if acknowledged < log.ack.len() && id == log.ack[acknowledged] {
+            acknowledged += 1
+        } else if !log.unknown.contains(id) { return false }
+        for j in 0..2 {
+            let item = b.records[2*i+j]
+            let write = b.r.history[i][j]
+            if item.sequence != 2*i+j+1 || item.subject != "x" || item.payload != "$id.$j" ||
+                write.subject != "x" || write.payload != "$id.$j" { return false }
+        }
+    }
+    acknowledged == log.ack.len()
+}
+
+priv fn open_voters(mut s: Schedule) needs { std.sys.Fs, http.Client, std.sys.Clock }
+    fails { std.sys.IoError, http.ClientError, InvalidSubject, Corrupt, std.json.Bad } {
+    for i in 0..3 {
+        let addr = std.sys.SocketAddr.localhost((1111+i).to_u16())
+        let stream = Stream { root: "/cluster/${addr.port()}", bucket: "http://sim",
+            state: Manifest { width: 1, segments: [], tail: [] } }
+        let b = restore_r3(move stream, addr, "1111,1112,1113")?
+        step_down(mut b.r)
+        s.nodes.push(b)
+    }
+}
+
+@derive(Copy)
+priv struct Scenario {
+    fault: Fault = .Clean,
+    head: bool = false,
+    race: bool = false,
+    lose_client_reply: bool = false,
+}
+
+test "S3 total disk loss" (seed: u64) {
+    provide { MemoryS3 } {
+        let tape = std.tape.fresh(seed)
+        let log = Ledger {}
+        let id: u64 = 0
+        let epoch = ""
+        let race = false
+        let modes: Vec<Scenario> = [
+            Scenario { fault: .Reject }, Scenario { fault: .Reject, head: true },
+            Scenario { fault: .Lost }, Scenario { fault: .Lost, head: true },
+            Scenario { fault: .Delay }, Scenario { fault: .Delay, head: true },
+            Scenario { fault: .Delay, head: true, race: true },
+            Scenario { lose_client_reply: true }, Scenario {},
+        ]
+        for generation in 0..=modes.len() {
+            // New providers destroy all three voters, files and peer queues.
+            // Only HTTP storage, client observations and schedule survive.
+            provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, MemoryPeers } {
+                std.sim.Env.seed(seed ^ generation)
+                assert !std.sys.Fs.exists("/cluster")?
+                std.sys.Fs.create_dir("/cluster")?
+                assert std.sys.Fs.list("/cluster")?.is_empty()
+                if race {
+                    // The delayed writer beats restore between GET and CAS.
+                    let attempt: Option<()> = try provision_s3("/cluster", "1111,1112,1113", "http://sim", true)
+                    assert attempt is .None
+                    assert std.sys.Fs.list("/cluster")?.is_empty()
+                    log.published.push(id)
+                    race = false
+                }
+                provision_s3("/cluster", "1111,1112,1113", "http://sim", generation > 0)?
+                let bucket = Bucket {}
+                StorageLab.exchange(mut bucket)
+                while !bucket.delayed.is_empty() {
+                    let req = bucket.delayed.pop()?
+                    let status = put(mut bucket, req)
+                    if is_head(req) { assert status == 412 } else { assert status == 200 }
+                }
+                StorageLab.exchange(mut bucket)
+                let s = Schedule {}
+                open_voters(mut s)?
+                assert s.nodes[0].r.vote.epoch != epoch
+                epoch = s.nodes[0].r.vote.epoch.clone()
+                for b in s.nodes { assert b.r.vote.epoch == epoch && intact(b, log) }
+                if modes.is_empty() { break }
+
+                let leader = tape.pick(3)
+                std.sim.Env.advance_ns(1000000000)
+                let count = 1 + tape.pick(5)
+                for _ in 0..count {
+                    id += 1
+                    assert turn(mut s, leader, id)?
+                    log.ack.push(id)
+                    log.published.push(id)
+                    assert intact(s.nodes[leader], log)
+                }
+
+                // Cover every boundary in every run, varying order, prefix
+                // length, proposer and whether a new ballot retries the PUT.
+                let mode = modes.remove(tape.pick(modes.len()))?
+                if mode.fault is .Clean && !mode.lose_client_reply { continue }
+                StorageLab.exchange(mut bucket)
+                race = mode.race
+                bucket.race = race
+                bucket.head = mode.head
+                bucket.fault = mode.fault
+                StorageLab.exchange(mut bucket)
+                id += 1
+                let decided = turn(mut s, leader, id)?
+                assert decided == mode.lose_client_reply
+                log.unknown.push(id)
+                StorageLab.exchange(mut bucket)
+                assert bucket.fault is .Clean
+                let conflicts = bucket.conflicts
+                StorageLab.exchange(mut bucket)
+                let published = mode.lose_client_reply || (mode.head && mode.fault is .Lost)
+                if published { log.published.push(id) }
+                let retry_slot = !mode.head && mode.fault is .Lost
+                let can_retry = mode.fault is .Lost || mode.fault is .Reject
+                if retry_slot || (can_retry && tape.pick(2) == 1) {
+                    // Local accepts survive until this election. The successful
+                    // next request must follow the recovered unknown group.
+                    std.sim.Env.advance_ns(1000000000)
+                    if !published { log.published.push(id) }
+                    id += 1
+                    assert turn(mut s, leader, id)?
+                    log.ack.push(id)
+                    log.published.push(id)
+                    assert intact(s.nodes[leader], log)
+                    if retry_slot {
+                        StorageLab.exchange(mut bucket)
+                        assert bucket.conflicts == conflicts + 1
+                        StorageLab.exchange(mut bucket)
+                    }
+                }
+            }
+        }
+        assert modes.is_empty() && log.unknown.len() == 8
+        let _ = dbg("s3 $seed ${log.ack.len()} ${log.unknown.len()} ${log.published.len()}")
+    }
+}
+
+test "S3 oracle rejects a valid catalog missing an acknowledged group" {
+    provide { MemoryS3 } {
+        let log = Ledger {}
+        let bucket = Bucket {}
+        let key = "http://sim/r3-head.json"
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, MemoryPeers } {
+            std.sim.Env.seed(1)
+            std.sys.Fs.create_dir("/cluster")?
+            provision_s3("/cluster", "1111,1112,1113", "http://sim", false)?
+            let s = Schedule {}
+            open_voters(mut s)?
+            std.sim.Env.advance_ns(1000000000)
+            assert turn(mut s, 0, 1)?
+            StorageLab.exchange(mut bucket)
+            let earlier = bucket.objects.get(key)?.clone()
+            StorageLab.exchange(mut bucket)
+            assert turn(mut s, 0, 2)?
+            log.ack = [1,2]
+            log.published = [1,2]
+            assert intact(s.nodes[0], log)
+            // Roll back only the simulated pointer. The shorter chain still
+            // passes production checksums and all three brokers can boot.
+            StorageLab.exchange(mut bucket)
+            bucket.objects.insert(key, earlier)
+            StorageLab.exchange(mut bucket)
+        }
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+            std.sim.Env.seed(2)
+            std.sys.Fs.create_dir("/cluster")?
+            provision_s3("/cluster", "1111,1112,1113", "http://sim", true)?
+            let s = Schedule {}
+            open_voters(mut s)?
+            for b in s.nodes {
+                assert intact(b, Ledger { ack: [1], published: [1] })
+                assert !intact(b, log)
+            }
+        }
+    }
+}
