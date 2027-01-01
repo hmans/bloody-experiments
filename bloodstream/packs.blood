@@ -1,0 +1,167 @@
+namespace bloodstream
+
+priv fn pack_url(bucket: str, last: u64, digest: u32) -> str {
+    "$bucket/packs/$last-$digest.seg"
+}
+
+priv fn directory_url(bucket: str, last: u64, digest: u32) -> str {
+    "$bucket/packs/$last-$digest.idx"
+}
+
+// Each directory authenticates the previous directory and the slot link
+// at that boundary. Read newest first, just like loose slots. The body
+// consists of unchanged independent gzip members, verified on range GET.
+priv fn read_directories(mut d: Directory, bucket: str, head: Catalog, tip: u32)
+    needs { std.sys.Fs, http.Client } fails { std.sys.IoError, http.ClientError, Corrupt } {
+    let last = head.packed
+    let digest = head.directory
+    let checksum = tip
+    while last>0 {
+        let resp = cold_get(directory_url(bucket,last,digest),2000)?
+        let raw = resp.bytes()
+        if raw.len()<36 || std.hash.crc32c(raw)!=digest || std.bytes.load_u64_le(raw,0)!=last { fail Corrupt {} }
+        digest = std.bytes.load_u32_le(raw,8)
+        let previous = std.bytes.load_u32_le(raw,12)
+        let body = std.bytes.load_u32_le(raw,16)
+        let n = std.bytes.load_u32_le(raw,20).to_u64()
+        if n==0 || n>1024 || n>last || raw.len()<24+n*12 ||
+            std.bytes.load_u32_le(raw,20+n*12)!=checksum { fail Corrupt {} }
+        let count: u64 = 0
+        for i in 0..n {
+            let width = std.bytes.load_u32_le(raw,28+i*12).to_u64()
+            if width==0 || width>900000 { fail Corrupt {} }
+            count += width
+        }
+        let at = 24+n*12
+        if at==raw.len() { fail Corrupt {} }
+        while at<raw.len() {
+            if raw.len()-at<8 { fail Corrupt {} }
+            let after = std.bytes.load_u32_le(raw,at).to_u64()
+            let size = std.bytes.load_u32_le(raw,at+4).to_u64()
+            at += 8
+            if after>=count || size>256 || size>raw.len()-at { fail Corrupt {} }
+            let .Ok(name) = try std.text.from_utf8_slice(raw[at..at+size]) else { fail Corrupt {} }
+            if (try validate(name,false)) is .Err { fail Corrupt {} }
+            if !d.path.is_empty() { subject_row(mut d.subjects,name,d.count+after,true)? }
+            at += size
+        }
+        d.count += count
+        let end = d.count
+        let offset: u64 = 0
+        let data = std.bytes.Bytes.new()
+        for i in 0..n {
+            let length = std.bytes.load_u32_le(raw,24+i*12)
+            if length==0 || offset+length.to_u64()>2097152 { fail Corrupt {} }
+            end -= std.bytes.load_u32_le(raw,28+i*12).to_u64()
+            encode_entry(mut data,last-n+i+1,SlotLocation { end, pack: last, digest: body,
+                checksum: std.bytes.load_u32_le(raw,32+i*12), offset: offset.to_u32(), length })
+            offset += length.to_u64()
+        }
+        if !d.path.is_empty() { write_entries(d,last-n+1,data.view_of())? }
+        last -= n
+        checksum = previous
+    }
+    if checksum!=0 || digest!=0 { fail Corrupt {} }
+}
+
+priv struct Pack {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    entries: std.bytes.Bytes = std.bytes.Bytes.new(),
+    names: Map<str,u64> = Map.new(),
+    records: u64 = 0,
+    budget: u64 = 0,
+}
+
+priv fn immutable(url: str, data: [u8]) needs { http.Client } fails { http.ClientError, Corrupt } {
+    let .Ok(req) = try http.ClientRequest.put(url).with_header("If-None-Match","*") else { fail Corrupt {} }
+    let resp = http.Client.execute(req.with_bytes_body(data.to_vec()).with_timeout(.{ total_ms: 2000 }))?
+    if !resp.is_ok() && resp.status!=412 { let _ = resp.filter_status_ok()? }
+    if cold_get(url,2000)?.bytes()!=data { fail Corrupt {} }
+}
+
+priv fn seal_pack(bucket: str, mut head: Catalog, p: Pack, previous: u32)
+    needs { http.Client } fails { http.ClientError, Corrupt } {
+    let n = p.entries.len()/12
+    let last = head.packed+n
+    let digest = std.hash.crc32c(p.bytes.view_of())
+    immutable(pack_url(bucket,last,digest),p.bytes.view_of())?
+    let data = std.bytes.Bytes.new()
+    data.push_u64_le(last)
+    data.push_u32_le(head.directory)
+    data.push_u32_le(previous)
+    data.push_u32_le(digest)
+    data.push_u32_le(n.to_u32())
+    data.push_bytes(p.entries.view_of())
+    for name in p.names.keys_view() {
+        let seq = p.names.lookup(name) ?? fail Corrupt {}
+        data.push_u32_le((p.records-seq).to_u32())
+        data.push_u32_le(name.len().to_u32())
+        data.push_str(name)
+    }
+    head.directory = std.hash.crc32c(data.view_of())
+    immutable(directory_url(bucket,last,head.directory),data.view_of())?
+    head.packed = last
+    head.version = 3
+}
+
+// Offline maintenance. Walk the loose suffix backwards to spool addresses,
+// then stream it forwards into bounded packs. Never delete on uncertain CAS.
+pub fn pack_s3(root: str, group: str, bucket: str)
+    needs { std.sys.Fs, http.Client } fails { std.sys.IoError, http.ClientError, Corrupt, std.json.Bad } {
+    if !std.sys.Fs.list(root)?.is_empty() { fail Corrupt {} }
+    let (head,tag) = catalog(bucket,group,2000)?
+    let base = head.packed
+    if base==head.last { return }
+    let scratch = Directory { path: "$root/addresses" }
+    std.sys.Fs.write_durable(scratch.path,[],.Stable)?
+    let slot = head.last
+    let link = head.checksum
+    while slot>base {
+        write_entry(scratch,slot-base,0,link)?
+        let (_,previous) = cold_slot(bucket,slot,link,2000)?
+        link = previous
+        slot -= 1
+    }
+    let verify = Directory {}
+    read_directories(mut verify,bucket,head,link)?
+    let p = Pack {}
+    let boundary = link
+    for i in 1..=head.last-base {
+        let check = entry(scratch,i)?.checksum
+        let resp = cold_get(slot_url(bucket,base+i,check),2000)?
+        let (record,previous) = decode_slot(resp.bytes(),base+i,check)?
+        if previous!=link || record.payload.len()>900000 { fail Corrupt {} }
+        let batch = std.json.decode<Vec<Write>>(record.payload)?
+        if batch.is_empty() { fail Corrupt {} }
+        let budget: u64 = 0
+        for item in batch {
+            if item.subject.len()>256 || (try validate(item.subject,false)) is .Err { fail Corrupt {} }
+            budget += item.subject.len()+8
+        }
+        if p.entries.len()>0 && (p.entries.len()==12288 || p.bytes.len()+resp.bytes().len()>2097152 ||
+            p.budget+budget>1048576) {
+            seal_pack(bucket,mut head,p,boundary)?
+            p = Pack {}
+            boundary = link
+        }
+        p.budget += budget
+        p.bytes.push_bytes(resp.bytes())
+        p.entries.push_u32_le(resp.bytes().len().to_u32())
+        p.entries.push_u32_le(batch.len().to_u32())
+        p.entries.push_u32_le(check)
+        for item in batch {
+            p.records += 1
+            p.names.insert(item.subject.clone(),p.records)
+        }
+        link = check
+    }
+    seal_pack(bucket,mut head,p,boundary)?
+    if head.packed!=head.last || link!=head.checksum { fail Corrupt {} }
+    put_catalog(bucket,head,tag)?
+    for i in 1..=head.last-base {
+        let check = entry(scratch,i)?.checksum
+        let req = http.ClientRequest.delete(slot_url(bucket,base+i,check)).with_timeout(.{ total_ms: 2000 })
+        let _ = http.Client.execute(req)?.filter_status_ok()?
+    }
+    std.sys.Fs.remove(scratch.path)?
+}

@@ -110,8 +110,7 @@ def overflow(c,s3):
         reply=commit(pattern,0,name)
         assert reply['status']=='conflict' and reply['actual']==actual,reply
 
-    # Fill the cache. Use a distinct prefix for the first group so the
-    # matching wildcard is also absent after the reverse rebuild.
+    # Use distinct prefixes to check wildcard maxima after reverse recovery.
     for i in range(33):
         names=[f'{"first" if i==0 else "rest"}.{128*i+j}' for j in range(128)]
         ack=commit('>',128*i,*names)
@@ -134,7 +133,7 @@ def overflow(c,s3):
     key=s3.list_objects_v2(Bucket=demo.BUCKET,Prefix='overflow/slots/1-')['Contents'][0]['Key']
     data=s3.get_object(Bucket=demo.BUCKET,Key=key)['Body'].read()
     s3.delete_object(Bucket=demo.BUCKET,Key=key)
-    assert commit('first.0',0,'first.0')['status']=='unavailable'
+    conflict('first.0','first.0',1)  # Subject comparisons need no object reads.
     assert rpc(p,'replay',start=1)['status']=='unavailable'
     s3.put_object(Bucket=demo.BUCKET,Key=key,Body=data)
     assert commit('first.*',128,'first.0')['status']=='ok'
@@ -142,6 +141,10 @@ def overflow(c,s3):
     conflict('first.0','first.0',4226)
     assert rpc(p,'replay',start=4228)['records']==[]
     # A bad directory must never cause a successful empty or shifted page.
+    with (c.root/str(p)/'subjects.idx').open('r+b') as f:
+        f.write(b'\xff')
+    assert commit('first.*',4226,'first.0')['status']=='unavailable'
+    assert commit('rest.4096',4225,'rest.4096')['status']=='unavailable'
     index=c.root/str(p)/'slots.idx'
     with index.open('r+b') as f:
         f.write(b'\xff')

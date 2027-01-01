@@ -78,7 +78,7 @@ priv fn poll_publisher(mut p: Publisher, now: u64) -> bool needs { std.sys.Net }
 @derive(Copy)
 priv enum Admission { Wait, Added, Full }
 
-priv fn admit(mut p: Publisher, b: Broker, mut group: Group) -> Admission needs { std.sys.Fs, http.Client } {
+priv fn admit(mut p: Publisher, b: Broker, mut group: Group) -> Admission needs { std.sys.Fs } {
     if p.closing || !p.tx.is_empty() || p.rx.len() - p.offset < 4 { return .Wait }
     let size = std.bytes.load_u32_be(p.rx.view_of(), p.offset).to_u64()
     if size == 0 || size > 1048576 { p.closing = true; return .Wait }
