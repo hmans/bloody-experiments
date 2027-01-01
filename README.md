@@ -169,10 +169,17 @@ on a macOS 26 arm64 runner. It uses read-only repository access and
 discards checkout credentials. Tests use loopback processes, temporary
 data and Moto for S3. They need no secrets or external accounts.
 
-The job runs `./setup.sh`, `./verify.sh` and the separate route overflow
-test. This covers the UI build, Blood checks, lint, unit tests, all seven
+The job runs setup, builds once and runs the same integration tests as
+`./verify.sh`, including route overflow. This covers the UI build, Blood checks, lint, unit tests, all seven
 executables and the integration tests above. Performance benchmarks and
 optional prolonged outage tests are separate from CI.
+
+CI runs six groups in parallel on a single runner. Each gets ten ports
+starting at 21860, 21870, 21880, 21890, 21900 or 21910 and uses disposable data.
+The default local `./verify.sh` runs the groups serially on ten ports.
+CI caches the Blood toolchain and packages, Chromium, and npm and pip
+downloads. Exact cache keys include the workflow, setup and dependency files.
+Each run creates a fresh virtual environment and builds from source.
 
 CI pins the actions, Node.js and Python in the workflow. Setup pins Blood
 and uses the npm lockfile, including Playwright and its Chromium revision.
@@ -181,9 +188,9 @@ Python version and a fresh virtual environment. Run from the repository root.
 
 ```sh
 PIP_CONSTRAINT="$PWD/.github/ci-constraints.txt" ./setup.sh
+./build.sh
 ulimit -n 4096
-./verify.sh
-.venv/bin/python -B tests/overflow.py
+./tests/integration.sh --parallel
 ```
 
 When updating Moto, regenerate the constraints with

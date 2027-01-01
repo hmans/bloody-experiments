@@ -17,24 +17,37 @@ jobs:
     name: Blood and integration tests
     runs-on: macos-26
     timeout-minutes: 30
+    env:
+      AWS_EC2_METADATA_DISABLED: "true"
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.context/deps/browsers
+      PIP_CACHE_DIR: ${{ github.workspace }}/.context/deps/pip
+      npm_config_cache: ${{ github.workspace }}/.context/deps/npm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '26.9.0'
+          node-version: '24.24.0'
           package-manager-cache: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.14.7'
+          python-version: '3.14.11'
+      - name: Restore pinned dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .context/.blood
+            .context/deps
+            ~/.cache/blood/v1/pkgs
+          key: deps-macos26-arm64-${{ hashFiles('setup.sh', 'package.lock', 'bloodychat/ui/package-lock.json', '.github/ci-constraints.txt', '.github/workflows/ci.yml') }}
       - name: Install Blood, Moto, UI dependencies and Chromium
         env:
           PIP_CONSTRAINT: ${{ github.workspace }}/.github/ci-constraints.txt
         run: ./setup.sh
-      - name: Build UI, check and test Blood, build executables and run integration tests
+      - name: Build UI, check and test Blood, build executables
+        run: ./build.sh
+      - name: Run integration tests in parallel
         run: |
           ulimit -n 4096
-          ./verify.sh
-      - name: Test route overflow and resynchronization
-        run: .venv/bin/python -B tests/overflow.py
+          ./tests/integration.sh --parallel
