@@ -101,18 +101,23 @@ priv fn turn(mut s: Schedule, i: u64, id: u64) -> bool
     if b.r.leader && id > 0 {
         let pending = Group {}
         for j in 0..2 {
-            let req = Request { v: 1, op: "commit", filter: "x", expected: b.records.len() + j,
+            let req = Request { v: 1, op: "commit", filter: "x", expected: sequence_head(b) + j,
                 batch: [Write { subject: "x", payload: "$id.$j" }] }
-            stage(mut pending, b.heads, b.records.len(), req, std.json.encode(req.batch).len())
+            stage_client(mut pending,b,req,std.json.encode(req.batch).len())
             assert pending.replies[j].status == "ok"
         }
         let subs: Vec<std.os.Fd> = []
         defer close_subs(move subs)
         ack = choose_group(mut b, mut subs, pending)?
         if ack {
-            assert b.records.len() == pending.replies[1].head
-            assert b.records[b.records.len() - 2].payload == "$id.0"
-            assert b.records[b.records.len() - 1].payload == "$id.1"
+            assert sequence_head(b) == pending.replies[1].head
+            if b.r.vote.epoch.is_empty() {
+                assert b.records[b.records.len() - 2].payload == "$id.0"
+                assert b.records[b.records.len() - 1].payload == "$id.1"
+            } else {
+                let page = cold_page(b.r.dir,sequence_head(b)-1)?
+                assert page.len()==2 && page[0].payload=="$id.0" && page[1].payload=="$id.1"
+            }
         }
         checkpoint(mut b)?
     }

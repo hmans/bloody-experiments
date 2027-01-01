@@ -99,6 +99,60 @@ def run(fn):
         server.stop()
 
 
+def overflow(c,s3):
+    c.provision()
+    p=c.boot(0)
+    def commit(pattern, expected, *names):
+        return rpc(p,'commit', filter=pattern, expected=expected,
+                   batch=[dict(subject=n,payload=n) for n in names])
+
+    def conflict(pattern, name, actual):
+        reply=commit(pattern,0,name)
+        assert reply['status']=='conflict' and reply['actual']==actual,reply
+
+    # Fill the cache. Use a distinct prefix for the first group so the
+    # matching wildcard is also absent after the reverse rebuild.
+    for i in range(33):
+        names=[f'{"first" if i==0 else "rest"}.{128*i+j}' for j in range(128)]
+        ack=commit('>',128*i,*names)
+        assert ack['status']=='ok' and ack['head']==128*(i+1),ack
+    conflict('rest.4096','rest.4096',4097)
+    conflict('rest.*','rest.4096',4224)
+    conflict('>','rest.4096',4224)
+    assert commit('rest.4096',4097,'rest.4096')['head']==4225
+    conflict('rest.>','rest.4096',4225)
+    assert rpc(p,'replay',start=4223)['records']==[
+        dict(sequence=i,subject=f'rest.{n}',payload=f'rest.{n}')
+        for i,n in [(4223,4222),(4224,4223),(4225,4096)]]
+    c.wipe()
+    c.provision('restore-s3')
+    p=c.boot(4225)
+    conflict('first.0','first.0',1)
+    conflict('first.>','first.0',128)
+    conflict('rest.4096','rest.4096',4225)
+    assert rpc(p,'replay',start=128)['records'][1]['subject']=='rest.128'
+    key=s3.list_objects_v2(Bucket=demo.BUCKET,Prefix='overflow/slots/1-')['Contents'][0]['Key']
+    data=s3.get_object(Bucket=demo.BUCKET,Key=key)['Body'].read()
+    s3.delete_object(Bucket=demo.BUCKET,Key=key)
+    assert commit('first.0',0,'first.0')['status']=='unavailable'
+    assert rpc(p,'replay',start=1)['status']=='unavailable'
+    s3.put_object(Bucket=demo.BUCKET,Key=key,Body=data)
+    assert commit('first.*',128,'first.0')['status']=='ok'
+    assert commit('new',0,'new')['status']=='ok'
+    conflict('first.0','first.0',4226)
+    assert rpc(p,'replay',start=4228)['records']==[]
+    # A bad directory must never cause a successful empty or shifted page.
+    index=c.root/str(p)/'slots.idx'
+    with index.open('r+b') as f:
+        f.write(b'\xff')
+    assert rpc(p,'replay',start=1)['status']=='unavailable'
+    c.close()
+    p=c.boot(4227)
+    assert rpc(p,'replay',start=1)['records'][0]['subject']=='first.0'
+    conflict('first.0','first.0',4226)
+    print('Exact and wildcard expectations survived overflow, missing data and restore')
+
+
 def faults(c,s3):
     c.provision()
     p=c.boot(0)
@@ -256,6 +310,7 @@ if __name__=='__main__':
         run(bench)
         sys.exit(0)
     run(storage)
+    run(overflow)
     run(faults)
     run(fenced)
     with tempfile.TemporaryDirectory(dir=HERE/'.context') as tmp:

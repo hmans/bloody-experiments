@@ -59,19 +59,21 @@ priv fn cold_slot(bucket: str, slot: u64, checksum: u32, timeout: u64 = 100) -> 
 
 // A majority has accepted this group. If another leader already advanced
 // the head, reconcile the value itself, independent of gzip encoding.
-priv fn store_group(b: Broker, batch: Vec<Write>) -> bool needs { http.Client }
+priv fn store_group(mut b: Broker, batch: Vec<Write>) -> bool needs { http.Client }
     fails { http.ClientError, Corrupt, std.json.Bad } {
     let bucket = b.stream.bucket
     let (head,tag) = catalog(bucket,b.r.vote.group)?
-    let slot = b.r.history.len()+1
+    let slot = slots(b.r)+1
     if head.epoch != b.r.vote.epoch || head.last < slot-1 { fail Corrupt {} }
     if head.last > slot { return false }
     let payload = std.json.encode(batch)
     if head.last == slot {
-        let (stored,_) = cold_slot(bucket,slot,head.checksum)?
-        if stored.payload != payload { fail Corrupt {} }
+        let (stored,prev) = cold_slot(bucket,slot,head.checksum)?
+        if stored.payload != payload || prev != b.r.dir.checksum { fail Corrupt {} }
+        b.r.dir.checksum = head.checksum
         return true
     }
+    if head.checksum != b.r.dir.checksum { fail Corrupt {} }
     let raw = std.bytes.Bytes.new()
     raw.push_u32_le(head.checksum)
     frame(mut raw,Record { sequence: slot, subject: "r3.batch", payload })
@@ -84,29 +86,48 @@ priv fn store_group(b: Broker, batch: Vec<Write>) -> bool needs { http.Client }
     if !resp.is_ok() && resp.status != 412 { return false }
     if cold_get(url)?.body != data { fail Corrupt {} }
     put_catalog(bucket,head,tag)?
+    b.r.dir.checksum = head.checksum
     true
 }
 
-priv fn cold_history(bucket: str, head: Catalog) -> Replay needs { http.Client }
-    fails { http.ClientError, Corrupt, std.json.Bad } {
-    let log = Replay {}
+priv fn cold_history(mut b: Broker, head: Catalog, vote: Vote) needs { std.sys.Fs, http.Client }
+    fails { std.sys.IoError, http.ClientError, Corrupt, std.json.Bad } {
     let slot = head.last
     let checksum = head.checksum
+    let index = !b.r.dir.path.is_empty()
     while slot > 0 {
-        let (record,previous) = cold_slot(bucket,slot,checksum,2000)?
+        let (record,previous) = cold_slot(b.stream.bucket,slot,checksum,2000)?
         let batch = std.json.decode<Vec<Write>>(record.payload)?
         if batch.is_empty() || record.payload.len()>900000 { fail Corrupt {} }
-        for item in batch {
-            if (try validate(item.subject,false)) is .Err { fail Corrupt {} }
+        if index {
+            write_entry(b.r.dir,slot,b.r.dir.count,checksum)?
+            if slot > vote.base && slot <= vote.base+vote.suffix.len() {
+                let old = vote.suffix[slot-vote.base-1]
+                if old.sequence!=slot || old.subject!="r3.batch" || old.payload!=record.payload { fail Corrupt {} }
+            }
         }
-        log.records.push(record.clone())
-        log.remote_reads += 1
+        for i in 0..batch.len() {
+            let item = batch[batch.len()-1-i]
+            if (try validate(item.subject,false)) is .Err { fail Corrupt {} }
+            if index && b.heads.lookup(item.subject) is .None {
+                let seq = b.r.dir.count
+                cache_head(mut b,item.subject,seq)
+            }
+            b.r.dir.count += 1
+        }
         checksum = previous
         slot -= 1
     }
     if checksum != 0 { fail Corrupt {} }
-    log.records.reverse()
-    log
+    b.r.dir.slots = head.last
+    b.r.dir.restored = head.last
+    b.r.dir.origin = b.r.dir.count
+    b.r.dir.checksum = head.checksum
+    let heads: Map<str,u64> = Map.new()
+    for name in b.heads.keys_view() {
+        heads.insert(name.clone(),b.r.dir.count-(b.heads.lookup(name) ?? 0))
+    }
+    b.heads = heads
 }
 
 /// Offline only. Claim a fresh generation for all three empty disks at once.
@@ -125,7 +146,9 @@ pub fn provision_s3(root: str, group: str, bucket: str, restore: bool)
     let tag = ""
     if restore {
         let (old,etag) = catalog(bucket,group,2000)?
-        let _ = cold_history(bucket,old)?
+        let stream = Stream { root: root.clone(), bucket: bucket.clone(), state: Manifest { width: 1, segments: [], tail: [] } }
+        let scratch = Broker { stream, records: [], heads: Map.new() }
+        cold_history(mut scratch,old,Vote {})?
         head.last = old.last
         head.checksum = old.checksum
         tag = etag.clone()

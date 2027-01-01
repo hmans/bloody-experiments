@@ -78,7 +78,7 @@ priv fn poll_publisher(mut p: Publisher, now: u64) -> bool needs { std.sys.Net }
 @derive(Copy)
 priv enum Admission { Wait, Added, Full }
 
-priv fn admit(mut p: Publisher, b: Broker, mut group: Group) -> Admission {
+priv fn admit(mut p: Publisher, b: Broker, mut group: Group) -> Admission needs { std.sys.Fs, http.Client } {
     if p.closing || !p.tx.is_empty() || p.rx.len() - p.offset < 4 { return .Wait }
     let size = std.bytes.load_u32_be(p.rx.view_of(), p.offset).to_u64()
     if size == 0 || size > 1048576 { p.closing = true; return .Wait }
@@ -91,7 +91,7 @@ priv fn admit(mut p: Publisher, b: Broker, mut group: Group) -> Admission {
     if req.v != 1 || req.op != "commit" || !req.group.is_empty() { p.closing = true; return .Wait }
     let bytes = std.json.encode(req.batch).len()
     if !group.replies.is_empty() && group.bytes + bytes > 262144 { return .Full }
-    stage(mut group, b.heads, b.records.len(), req, bytes)
+    stage_client(mut group,b,req,bytes)
     p.offset = start + size
     .Added
 }

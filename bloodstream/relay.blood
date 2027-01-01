@@ -54,7 +54,7 @@ priv fn forward(mut links: Vec<Relay>, b: Broker, req: Request, move fd: std.os.
         }
     }
     // Only before sending anything can this node guarantee no write.
-    let reply = Response { v: 1,status: "unavailable",head: b.records.len() }
+    let reply = Response { v: 1,status: "unavailable",head: sequence_head(b) }
     defer std.sys.Net.close_quiet(move fd)
     if (try send_frame(fd,std.json.encode(reply),std.sys.Clock.now()+5000000)) is .Err { return }
 }
