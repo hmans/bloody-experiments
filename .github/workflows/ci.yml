@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  blood:
+    runs-on: macos-26
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/blood/v1/pkgs
+          key: blood-0.0.30-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package.lock') }}
+      - name: Check, lint and unit test Blood
+        run: |
+          ./setup.sh --blood-only
+          export PATH="$PWD/.context/.blood/bin:$PATH"
+          # The full local build generates this function from the Svelte bundle.
+          cat > bloodychat/assets.blood <<'EOF'
+          namespace bloodychat
+
+          priv fn asset(id: u32) -> http.Response {
+              http.Response.text(404, "Missing asset $id")
+          }
+          EOF
+          blood check
+          blood lint
+          blood test

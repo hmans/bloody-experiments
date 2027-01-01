@@ -1,0 +1,87 @@
+namespace bloodychat
+
+// A post keeps its original ID, body and room revision across elections.
+// execute first reattaches and replays when the previous outcome is unknown.
+// The room CAS fences even an earlier attempt still in flight.
+priv fn web_command(mut hub: Hub, cmd: Command) -> http.Response needs { Journal, std.sys.Net, std.sys.Clock } {
+    let recover = hub.bus.link.seeds.len() == 3 && cmd.op == "post" && token(cmd.id)
+    if hub.chat.uncertain && (!recover || hub.exhausted) { return http.Response.status(503) }
+    let until = if recover { std.sys.Clock.now()+4500000000 } else { 0 }
+    if recover { Journal.limit(until) }
+    defer { if recover { Journal.limit(0) } }
+    let retry = false
+    loop {
+        if (try execute(mut hub,cmd)) is .Ok(json) {
+            hub.exhausted = false
+            let body = json.clone()
+            if retry && (try std.json.decode<Reply>(json)) is .Ok(result) && result.status == "duplicate" {
+                body = reply("ok",result.revision)
+            }
+            return http.Response.text(200,body).with_content_type("application/json")
+        }
+        if !recover || std.sys.Clock.now()+50000000 >= until { break }
+        maintain(mut hub)
+        std.sys.Clock.sleep(.{ ns: 40000000 })
+        if std.sys.Clock.now() >= until { break }
+        retry = true
+    }
+    // Avoid another full wait per queued post while quorum is down.
+    hub.exhausted = recover
+    http.Response.text(503, "Journal interrupted. Check the room before retrying.")
+}
+
+priv layer Site(move initial: Chat, move authority: str, move seeds: Vec<std.sys.SocketAddr>, source: u64): http.Exchange, http.Ticker
+    needs { Journal, std.sys.Net, std.sys.Clock } {
+    let state: std.sync.Mutex<Hub> = make_hub(move initial, seeds, source)
+    defer shutdown(move state)
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 1)?
+        b.add(.Get, "/app.js", 2)?
+        b.add(.Get, "/app.css", 3)?
+        b.add(.Post, "/api", 4)?
+        b.add(.Get, "/live", 5, .{ route_kind: .Upgrade })?
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if (req.header("host") ?? "") != authority { return .Reply(http.Response.status(403)) }
+        if http.unmatched_response(req) is .Some(res) { return .Reply(res) }
+        if meta.route_id < 4 {
+            return .Reply(asset(meta.route_id).with_header("Cache-Control", "no-cache")
+                .with_header("Content-Security-Policy", "default-src 'self'; connect-src 'self' ws://$authority; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'"))
+        }
+        if (req.header("origin") ?? "") != "http://$authority" { return .Reply(http.Response.status(403)) }
+        if meta.route_id == 5 {
+            if state.with(|mut h: Hub| -> bool { h.chat.uncertain }) { return .Reply(http.Response.status(503)) }
+            if state.with(|mut h: Hub| -> bool { h.peers.len() >= 128 }) { return .Reply(http.Response.status(503)) }
+            return upgrade(req)
+        }
+        if (req.header("content-type") ?? "") != "application/json" { return .Reply(http.Response.status(403)) }
+        if req.body_bytes().len() > 16384 { return .Reply(http.Response.status(413)) }
+        let .Ok(cmd) = try std.json.decode_bytes<Command>(req.body_bytes()) else {
+            return .Reply(http.Response.text(400, "Invalid request"))
+        }
+        .Reply(state.with(|mut h: Hub| -> http.Response { web_command(mut h, cmd) }))
+    }
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move d: http.DetachedConn) -> Option<http.DetachedConn> {
+        state.with(|mut h: Hub| -> Option<http.DetachedConn> { attach(mut h, move d) })
+    }
+    fn on_tick(_now: u64) -> http.TickAction {
+        if state.with(|mut h: Hub| -> bool {
+            if (try refresh(mut h)) is .Err && seeds.len() != 3 { return true }
+            if !h.chat.uncertain { h.exhausted = false }
+            maintain(mut h)
+            false
+        }) { return .Stop }
+        .Continue
+    }
+}
+
+priv fn web(move chat: Chat, addr: std.sys.SocketAddr, seeds: Vec<std.sys.SocketAddr> = [])
+    needs { Journal, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio }
+    fails { std.sys.IoError, http.RouteConflict } {
+    let listener = std.sys.Net.listen(addr, .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.write_out("BloodyChat http://${addr.text()}/\n")?
+    provide { Site(move chat, addr.text(), seeds.clone(), addr.port().to_u64()), http.SseHub.None, http.PipeLane.None, http.WorkerLane.None } {
+        http.serve_exchange_on(listener, .{ tick_ms: .Some(100), drain_ms: 50 })?
+    }
+}

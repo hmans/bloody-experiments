@@ -1,0 +1,72 @@
+namespace bloodstream
+
+// Each frame has a length, CRC32C, sequence, subject length, subject and payload.
+priv fn frame(mut out: std.bytes.Bytes, record: Record) {
+    let body = std.bytes.Bytes.new()
+    body.push_u64_le(record.sequence)
+    body.push_u64_le(record.subject.len())
+    body.push_str(record.subject)
+    body.push_str(record.payload)
+    out.push_u64_le(body.len())
+    out.push_u32_le(std.hash.crc32c(body.view_of()))
+    out.push_bytes(body.view_of())
+}
+
+priv fn decode_frames(raw: [u8], first: u64) -> Vec<Record> fails { Corrupt } {
+    let records: Vec<Record> = []
+    let reader = std.bytes.Reader.new(raw)
+    while !reader.is_empty() {
+        let .Some(n) = reader.u64_le() else { fail Corrupt {} }
+        let .Some(check) = reader.u32_le() else { fail Corrupt {} }
+        let .Some(body) = reader.take(n) else { fail Corrupt {} }
+        if n < 16 || std.hash.crc32c(body) != check { fail Corrupt {} }
+        let sequence = std.bytes.load_u64_le(body, 0)
+        let size = std.bytes.load_u64_le(body, 8)
+        if sequence != first + records.len() || size > n - 16 { fail Corrupt {} }
+        let .Some(subject) = (try std.text.from_utf8_slice(body[16..16+size])).ok() else { fail Corrupt {} }
+        let .Some(payload) = (try std.text.from_utf8_slice(body[16+size..n])).ok() else { fail Corrupt {} }
+        records.push(Record { sequence, subject: subject.clone(), payload: payload.clone() })
+    }
+    records
+}
+
+@derive(std.Json)
+priv struct Block {
+    first: u64,
+    last: u64,
+    offset: u64,
+    length: u64,
+    raw_size: u64,
+    checksum: u32,
+    subjects: Vec<str>,
+}
+
+priv fn pack(records: Vec<Record>, mut blocks: Vec<Block>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let raw = std.bytes.Bytes.new()
+    let subjects: Vec<str> = []
+    let first = records[0].sequence
+    for i in 0..records.len() {
+        let r = records[i]
+        frame(mut raw, r)
+        if !subjects.contains(r.subject) { subjects.push(r.subject.clone()) }
+        if (i + 1) % 16 == 0 || i + 1 == records.len() {
+            let compressed = std.compress.gzip.compress(raw.view_of())
+            blocks.push(Block { first, last: r.sequence, offset: out.len(), length: compressed.len(),
+                raw_size: raw.len(), checksum: std.hash.crc32c(compressed), subjects: subjects.clone() })
+            out.push_bytes(compressed)
+            first = r.sequence + 1
+            raw.clear()
+            subjects.clear()
+        }
+    }
+    out.into_vec()
+}
+
+priv fn unpack(data: [u8], block: Block) -> Vec<Record> fails { Corrupt } {
+    if data.len() != block.length || std.hash.crc32c(data) != block.checksum { fail Corrupt {} }
+    let .Ok(raw) = try std.compress.gzip.decompress(data, block.raw_size) else { fail Corrupt {} }
+    let records = decode_frames(raw, block.first)?
+    if raw.len() != block.raw_size || records.len() != block.last - block.first + 1 { fail Corrupt {} }
+    records
+}

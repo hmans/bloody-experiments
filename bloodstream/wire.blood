@@ -1,0 +1,195 @@
+namespace bloodstream
+
+// One request per connection unless upgraded. A big-endian u32 gives the
+// UTF-8 JSON length. Reject oversized frames before allocating their bodies.
+@derive(std.Json)
+pub struct Write { pub subject: str, pub payload: str }
+
+@derive(std.Json)
+pub struct Request {
+    pub v: u64,
+    pub op: str,
+    pub start: u64 = 1,
+    pub filter: str = "",
+    pub expected: u64 = 0,
+    pub cursor: Option<u64> = .None,
+    pub forwarded: bool = false,
+    pub group: str = "",
+    pub ballot: u64 = 0,
+    pub batch: Vec<Write> = [],
+}
+
+@derive(std.Json)
+pub struct Response {
+    pub v: u64,
+    pub status: str,
+    pub members: str = "",
+    pub head: u64,
+    pub first: u64 = 0,
+    pub actual: u64 = 0,
+    pub ballot: u64 = 0,
+    pub slot: u64 = 0,
+    pub value: Vec<Write> = [],
+    pub records: Vec<Record> = [],
+}
+
+priv fn wire_error() -> std.sys.IoError {
+    std.sys.IoError { kind: .Invalid, path: "Bloodstream transport" }
+}
+
+priv fn pause_io(until: u64) needs { std.sys.Clock } fails { std.sys.IoError } {
+    if std.sys.Clock.now() >= until { fail std.sys.IoError { kind: .TimedOut, path: "Bloodstream transport" } }
+    std.sys.Clock.sleep(.{ ns: 500000 })
+}
+
+priv fn receive_frame(fd: std.os.Fd, until: u64) -> std.bytes.Bytes
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    fill_frame(fd, mut buf, until)?
+    buf
+}
+
+// Keep the prefix and any partial body when a group drain expires.
+priv fn is_core(buf: std.bytes.Bytes) -> bool {
+    buf.len() == 5 && buf.view_of()[0] == 0 && buf.view_of()[4] >= 1 && (buf.view_of()[4] <= 7 || buf.view_of()[4] == 16)
+}
+
+priv fn fill_frame(fd: std.os.Fd, mut buf: std.bytes.Bytes, until: u64, classify: bool = false)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        let target: u64 = 4
+        if buf.len() >= 4 {
+            let size = std.bytes.load_u32_be(buf.view_of(), 0).to_u64()
+            if size == 0 || size > 1049093 { fail wire_error() }
+            if classify && is_core(buf) && size >= 7 { return }
+            if classify && buf.len() == 4 { target = 5 }
+            else {
+                if size > 1048576 { fail wire_error() }
+                target += size
+            }
+        }
+        if buf.len() == target && !(classify && target == 5 && std.bytes.load_u32_be(buf.view_of(),0) > 1) { break }
+        if std.sys.Clock.now() >= until { fail wire_error() }
+        let n = std.sys.Net.recv_upto(fd, mut buf, target - buf.len()) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .WouldBlock { fail wire_error() }
+                pause_io(until)?
+                continue
+            }
+        }
+        if n == 0 { fail wire_error() }
+    }
+    buf.consume(4)
+}
+
+priv fn send_frame(fd: std.os.Fd, json: str, until: u64)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    if json.len() > 1048576 { fail wire_error() }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_be(json.len().to_u32())
+    bytes.push_str(json)
+    send_bytes(fd, bytes, until)?
+}
+
+priv fn send_bytes(fd: std.os.Fd, bytes: std.bytes.Bytes, until: u64)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let offset: u64 = 0
+    while offset < bytes.len() {
+        if std.sys.Clock.now() >= until { fail wire_error() }
+        let n = std.sys.Net.send_from(fd, bytes, offset) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .WouldBlock { fail wire_error() }
+                pause_io(until)?
+                continue
+            }
+        }
+        if n == 0 { fail wire_error() }
+        offset += n
+    }
+}
+
+/// A missing commit reply is ambiguous. A caller must recover before writing again.
+pub fn call(addr: std.sys.SocketAddr, request: Request, timeout: u64 = 2500000000) -> Response
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    exchange(addr, request, timeout)?
+}
+
+/// Short probe for seed discovery. Never let a stalled seed block the next one.
+pub fn probe(addr: std.sys.SocketAddr) -> Response
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    exchange(addr, Request { v: 1, op: "status" }, 150000000)?
+}
+
+/// Short read-only check before using a persistent publisher.
+pub fn check_head(addr: std.sys.SocketAddr, timeout: u64 = 300000000) -> Response
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    exchange(addr, Request { v: 1, op: "info" }, timeout)?
+}
+
+priv fn exchange(addr: std.sys.SocketAddr, request: Request, timeout: u64) -> Response
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + timeout
+    let fd = begin_call(addr, std.json.encode(request), until, timeout)?
+    defer std.sys.Net.close_quiet(move fd)
+    let bytes = receive_frame(fd, until)?
+    let .Ok(reply) = try std.json.decode_bytes<Response>(bytes.view_of()) else { fail wire_error() }
+    if reply.v != 1 { fail wire_error() }
+    reply.clone()
+}
+
+priv fn begin_call(addr: std.sys.SocketAddr, body: str, until: u64, timeout: u64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    if timeout == 0 { fail wire_error() }
+    let connect = if timeout < 90000000 { std.os.Timespec { sec: 0, nsec: timeout.to_i64() } }
+        else if timeout < 1000000000 { std.os.Timespec { sec: 0, nsec: 90000000 } }
+        else { std.os.Timespec { sec: 1, nsec: 0 } }
+    let fd = std.sys.Net.connect(addr, .Some(connect))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    send_frame(fd, body, until)?
+    move fd
+}
+
+/// Register before replay. After the framed reply each committed batch sends
+/// one big-endian u64 head. A disconnect requires a new subscription.
+pub fn subscribe(addr: std.sys.SocketAddr, timeout: u64 = 2500000000) -> (std.os.Fd, u64)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + timeout
+    let fd = begin_call(addr, std.json.encode(Request { v: 1, op: "subscribe" }), until, timeout)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let bytes = receive_frame(fd, until)?
+    let .Ok(reply) = try std.json.decode_bytes<Response>(bytes.view_of()) else { fail wire_error() }
+    if reply.v != 1 || reply.status != "ok" { fail wire_error() }
+    (move fd, reply.head)
+}
+
+/// Drain a bounded chunk, preserving any partial head for the next tick.
+pub fn hints(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Option<u64>
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let n = std.sys.Net.recv_upto(fd, mut buf, 8192) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .WouldBlock { return .None }
+            fail wire_error()
+        }
+    }
+    if n == 0 { fail wire_error() }
+    let complete = buf.len() - buf.len() % 8
+    if complete == 0 { return .None }
+    let head = std.bytes.load_u64_be(buf.view_of(), complete - 8)
+    buf.consume(complete)
+    .Some(head)
+}
+
+/// Discover fixed loopback membership from one reachable seed. Preserve
+/// the supplied node first for Bloodflow and Bloodstream. R1 has no membership.
+pub fn endpoints(addr: std.sys.SocketAddr) -> Vec<std.sys.SocketAddr>
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let state = call(addr,Request { v: 1,op: "status" })?
+    let seeds: Vec<std.sys.SocketAddr> = [addr]
+    if state.status == "invalid" { return seeds }
+    let .Ok(cluster) = try config(state.members,addr) else { fail wire_error() }
+    for node in cluster.members {
+        if node != addr { seeds.push(node) }
+    }
+    seeds
+}

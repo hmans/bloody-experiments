@@ -1,0 +1,112 @@
+namespace bloodstream
+
+// One hop only. Keep voting in the main loop while a downstream client
+// waits for the leader. A tunnel stays bound to its original leader.
+priv linear struct Relay {
+    client: std.os.Fd, upstream: std.os.Fd,
+    request: std.bytes.Bytes, response: std.bytes.Bytes,
+    ballot: u64, progress: u64, streaming: bool, publisher: bool, ended: bool = false, answered: bool = false,
+}
+
+priv fn release_relay(move r: Relay) needs { std.sys.Net } {
+    let Relay { client, upstream, .. } = move r
+    std.sys.Net.close_quiet(move client)
+    std.sys.Net.close_quiet(move upstream)
+}
+
+priv fn shutdown_relays(move links: Vec<Relay>) needs { std.sys.Net } {
+    loop {
+        match move links.into_empty() {
+            .Ok(()) => break
+            .Err(rest) => {
+                links = move rest
+                match move links.try_pop() {
+                    .Some(r) => release_relay(move r)
+                    .None => {}
+                }
+            }
+        }
+    }
+}
+
+priv fn forward(mut links: Vec<Relay>, b: Broker, req: Request, move fd: std.os.Fd)
+    needs { std.sys.Net, std.sys.Clock } {
+    let ballot = b.r.vote.promised
+    let index = ballot % 3
+    if !req.forwarded && ballot > 0 && index+1 != b.r.vote.id && links.len() < 160 {
+        let next = req.clone()
+        next.forwarded = true
+        let body = std.json.encode(next)
+        if body.len() <= 1048576 {
+            let timeout = std.os.Timespec { sec: 0, nsec: 5000000 }
+            if (try std.sys.Net.connect(b.r.members[index],.Some(timeout))) is .Ok(up) {
+                if (try std.sys.Net.set_nonblocking(up,true)) is .Ok {
+                    let bytes = std.bytes.Bytes.new()
+                    bytes.push_u32_be(body.len().to_u32())
+                    bytes.push_str(body)
+                    links.push(Relay { client: move fd, upstream: move up, request: bytes,
+                        response: std.bytes.Bytes.new(), ballot, progress: std.sys.Clock.now(),
+                        publisher: req.op == "publisher", streaming: req.op == "publisher" || req.op == "subscribe" })
+                    return
+                }
+                std.sys.Net.close_quiet(move up)
+            }
+        }
+    }
+    // Only before sending anything can this node guarantee no write.
+    let reply = Response { v: 1,status: "unavailable",head: b.records.len() }
+    defer std.sys.Net.close_quiet(move fd)
+    if (try send_frame(fd,std.json.encode(reply),std.sys.Clock.now()+5000000)) is .Err { return }
+}
+
+// Each direction buffers one chunk. Do not fetch a second chunk before
+// flushing the first. EOF after a partial reply must never become a retry.
+priv fn pipe_step(src: std.os.Fd, dest: std.os.Fd, mut buf: std.bytes.Bytes, mut progress: u64, now: u64, mut eof: bool)
+    -> bool needs { std.sys.Net } {
+    if buf.is_empty() {
+        let n = std.sys.Net.recv_upto(src,mut buf,65536) catch {
+            std.sys.IoError { kind, .. } => return kind == .WouldBlock
+        }
+        if n == 0 { eof = true; return false }
+        progress = now
+    }
+    let n = std.sys.Net.send_from(dest,buf,0) catch {
+        std.sys.IoError { kind, .. } => return kind == .WouldBlock
+    }
+    if n == 0 { return false }
+    buf.consume(n)
+    progress = now
+    true
+}
+
+priv fn pump_relay(mut r: Relay, ballot: u64, now: u64) -> bool needs { std.sys.Net } {
+    if r.ballot != ballot { return false }
+    if now-r.progress > 2000000000 &&
+        (r.ended || !r.streaming || !r.answered || !r.request.is_empty() || !r.response.is_empty()) { return false }
+    let eof = false
+    let prev = r.progress
+    if !pipe_step(r.upstream,r.client,mut r.response,mut r.progress,now,mut eof) { return false }
+    if prev != r.progress { r.answered = true }
+    if !r.ended && (r.streaming || !r.request.is_empty()) {
+        if pipe_step(r.client,r.upstream,mut r.request,mut r.progress,now,mut eof) { return true }
+        // A publisher may finish sending before it drains acknowledgements.
+        if !eof || !r.publisher { return false }
+        if (try std.sys.Net.shutdown_write(r.upstream)) is .Err { return false }
+        r.ended = true
+        r.progress = now
+    }
+    true
+}
+
+priv fn pump_relays(mut links: Vec<Relay>, ballot: u64) needs { std.sys.Net, std.sys.Clock } {
+    if links.is_empty() { return }
+    let now = std.sys.Clock.now()
+    let i: u64 = 0
+    while i < links.len() {
+        if pump_relay(mut links[i],ballot,now) { i += 1; continue }
+        match move try links.swap_remove(i) {
+            .Ok(r) => release_relay(move r)
+            .Err(_) => return
+        }
+    }
+}

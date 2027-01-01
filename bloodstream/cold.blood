@@ -1,0 +1,139 @@
+namespace bloodstream
+
+// One immutable compressed group per slot. The checksummed catalog is the
+// authority for the end of the stream, including the latest complete group.
+@derive(std.Json)
+priv struct Catalog {
+    version: u64,
+    group: str,
+    epoch: str,
+    last: u64 = 0,
+    checksum: u32 = 0,
+}
+
+priv fn cold_get(url: str, timeout: u64 = 100) -> http.ClientResponse needs { http.Client }
+    fails { http.ClientError } {
+    let req = http.ClientRequest.get(url).with_timeout(.{ total_ms: timeout })
+    http.Client.execute(req)?.filter_status_ok()?
+}
+
+priv fn catalog(bucket: str, group: str, timeout: u64 = 100) -> (Catalog,str) needs { http.Client }
+    fails { http.ClientError, Corrupt, std.json.Bad } {
+    let resp = cold_get("$bucket/r3-head.json",timeout)?
+    let tag = resp.header("etag") ?? fail Corrupt {}
+    let env = std.json.decode_bytes<Envelope>(resp.bytes())?
+    if crc(env.data) != env.checksum { fail Corrupt {} }
+    let head = std.json.decode<Catalog>(env.data)?
+    if head.version != 2 || head.group != group || head.epoch.is_empty() || tag.is_empty() { fail Corrupt {} }
+    (head,tag.clone())
+}
+
+// The same compare-and-swap protects appends and disaster recovery.
+// A stale leader can neither roll the head back nor cross a restore.
+priv fn put_catalog(bucket: str, head: Catalog, tag: str) needs { http.Client }
+    fails { http.ClientError, Corrupt } {
+    let data = std.json.encode(head)
+    let encoded = std.json.encode(Envelope { data: data.clone(), checksum: crc(data) })
+    let key = if tag.is_empty() { "If-None-Match" } else { "If-Match" }
+    let value = if tag.is_empty() { "*" } else { tag.clone() }
+    let .Ok(req) = try http.ClientRequest.put("$bucket/r3-head.json").with_header(key,value) else { fail Corrupt {} }
+    let _ = http.Client.execute(req.with_bytes_body(std.bytes.of_str(encoded)).with_timeout(.{ total_ms: 100 }))?.filter_status_ok()?
+}
+
+priv fn slot_url(bucket: str, slot: u64, checksum: u32) -> str {
+    "$bucket/slots/$slot-$checksum.seg"
+}
+
+// The key covers the compressed bytes, including the previous link.
+// The existing frame format separately checks the sequence and payload.
+priv fn cold_slot(bucket: str, slot: u64, checksum: u32, timeout: u64 = 100) -> (Record,u32)
+    needs { http.Client } fails { http.ClientError, Corrupt } {
+    let resp = cold_get(slot_url(bucket,slot,checksum),timeout)?
+    if std.hash.crc32c(resp.bytes()) != checksum { fail Corrupt {} }
+    let .Ok(raw) = try std.compress.gzip.decompress(resp.bytes(),1048576) else { fail Corrupt {} }
+    if raw.len() < 4 { fail Corrupt {} }
+    let records = decode_frames(raw[4..raw.len()],slot)?
+    if records.len()!=1 || records[0].subject!="r3.batch" { fail Corrupt {} }
+    (records[0].clone(),std.bytes.load_u32_le(raw,0))
+}
+
+// A majority has accepted this group. If another leader already advanced
+// the head, reconcile the value itself, independent of gzip encoding.
+priv fn store_group(b: Broker, batch: Vec<Write>) -> bool needs { http.Client }
+    fails { http.ClientError, Corrupt, std.json.Bad } {
+    let bucket = b.stream.bucket
+    let (head,tag) = catalog(bucket,b.r.vote.group)?
+    let slot = b.r.history.len()+1
+    if head.epoch != b.r.vote.epoch || head.last < slot-1 { fail Corrupt {} }
+    if head.last > slot { return false }
+    let payload = std.json.encode(batch)
+    if head.last == slot {
+        let (stored,_) = cold_slot(bucket,slot,head.checksum)?
+        if stored.payload != payload { fail Corrupt {} }
+        return true
+    }
+    let raw = std.bytes.Bytes.new()
+    raw.push_u32_le(head.checksum)
+    frame(mut raw,Record { sequence: slot, subject: "r3.batch", payload })
+    let data = std.compress.gzip.compress(raw.view_of())
+    head.last = slot
+    head.checksum = std.hash.crc32c(data)
+    let url = slot_url(bucket,slot,head.checksum)
+    let .Ok(req) = try http.ClientRequest.put(url).with_header("If-None-Match","*") else { fail Corrupt {} }
+    let resp = http.Client.execute(req.with_bytes_body(data.clone()).with_timeout(.{ total_ms: 100 }))?
+    if !resp.is_ok() && resp.status != 412 { return false }
+    if cold_get(url)?.body != data { fail Corrupt {} }
+    put_catalog(bucket,head,tag)?
+    true
+}
+
+priv fn cold_history(bucket: str, head: Catalog) -> Replay needs { http.Client }
+    fails { http.ClientError, Corrupt, std.json.Bad } {
+    let log = Replay {}
+    let slot = head.last
+    let checksum = head.checksum
+    while slot > 0 {
+        let (record,previous) = cold_slot(bucket,slot,checksum,2000)?
+        let batch = std.json.decode<Vec<Write>>(record.payload)?
+        if batch.is_empty() || record.payload.len()>900000 { fail Corrupt {} }
+        for item in batch {
+            if (try validate(item.subject,false)) is .Err { fail Corrupt {} }
+        }
+        log.records.push(record.clone())
+        log.remote_reads += 1
+        checksum = previous
+        slot -= 1
+    }
+    if checksum != 0 { fail Corrupt {} }
+    log.records.reverse()
+    log
+}
+
+/// Offline only. Claim a fresh generation for all three empty disks at once.
+/// Never use this to replace an individual voter in a live cluster.
+pub fn provision_s3(root: str, group: str, bucket: str, restore: bool)
+    needs { std.sys.Fs, http.Client, std.sys.Random }
+    fails { std.sys.IoError, http.ClientError, Corrupt, std.json.Bad } {
+    if bucket.is_empty() || !std.sys.Fs.list(root)?.is_empty() { fail Corrupt {} }
+    let ports = std.text.split(group,",")
+    if ports.len()!=3 { fail Corrupt {} }
+    let .Ok(addr) = try std.sys.SocketAddr.parse("127.0.0.1:${ports[0]}") else { fail Corrupt {} }
+    let r = config(group,addr)?
+    let .Ok(random) = try std.sys.Random.bytes(16) else { fail Corrupt {} }
+    let epoch = "${std.bytes.load_u64_le(random,0)}-${std.bytes.load_u64_le(random,8)}"
+    let head = Catalog { version: 2, group: group.clone(), epoch: epoch.clone() }
+    let tag = ""
+    if restore {
+        let (old,etag) = catalog(bucket,group,2000)?
+        let _ = cold_history(bucket,old)?
+        head.last = old.last
+        head.checksum = old.checksum
+        tag = etag.clone()
+    }
+    put_catalog(bucket,head,tag)?
+    for i in 0..3 {
+        let dir = "$root/${r.members[i].port()}"
+        std.sys.Fs.create_dir(dir)?
+        replace_vote(dir, Vote { id: i+1, group: group.clone(), epoch: epoch.clone(), base: head.last })?
+    }
+}

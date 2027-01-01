@@ -1,0 +1,42 @@
+namespace bloodychat
+
+priv enum Event { Added(str), Removed(str) }
+@derive(Copy)
+priv struct LimitExceeded {}
+
+// One actor, one message, canonical emoji names.
+priv fn add(groups: Set<str>, emoji: str) -> Option<Event>
+    fails { LimitExceeded } {
+    if groups.contains(emoji) { return .None }
+    if groups.len() >= 20 { fail LimitExceeded {} }
+    .Some(.Added(emoji.clone()))
+}
+
+priv fn apply(mut groups: Set<str>, event: Event) {
+    match event {
+        .Added(name) => { let _ = groups.insert(name.clone()) }
+        .Removed(name) => { let _ = groups.remove(name) }
+    }
+}
+
+pub fn reaction_demo() needs { std.sys.Stdio } fails { std.sys.IoError, LimitExceeded } {
+    let groups: Set<str> = Set.new()
+    for emoji in ["🩸", "🩸", "🔥"] {
+        if add(groups, emoji)? is .Some(event) {
+            apply(mut groups, event)
+            std.sys.Stdio.write_out("ReactionAdded  $emoji\n")?
+        } else {
+            std.sys.Stdio.write_out("Retry          $emoji  (no event)\n")?
+        }
+    }
+}
+
+test "retry at capacity, then free a slot" {
+    let groups: Set<str> = Set.new()
+    for i in 0..20 { apply(mut groups, .Added("emoji$i")) }
+    assert add(groups, "emoji0")? is .None
+    let result = try add(groups, "🔥")
+    assert result is .Err
+    apply(mut groups, .Removed("emoji0"))
+    assert add(groups, "🔥")? is .Some
+}

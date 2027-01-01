@@ -1,0 +1,243 @@
+namespace bloodflow
+
+priv linear struct Peer {
+    fd: std.os.Fd, token: u64, rx: std.bytes.Bytes, partial: u64 = 0, writing: bool = false,
+}
+
+priv fn close_peer(move p: Peer) needs { std.sys.Net } {
+    let Peer { fd, token, rx, partial, writing } = move p
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn shutdown(move peers: Vec<Peer>) needs { std.sys.Net } {
+    loop {
+        match move peers.into_empty() {
+            .Ok(()) => break
+            .Err(rest) => {
+                peers = move rest
+                match move peers.try_pop() {
+                    .Some(p) => close_peer(move p)
+                    .None => {}
+                }
+            }
+        }
+    }
+}
+
+priv fn receive(mut peer: Peer, mut cache: Routes, mut outs: Vec<Output>, i: u64, mut serial: u64, mut mesh: Mesh, now: u64) -> bool
+    needs { std.sys.Net } {
+    let n = std.sys.Net.recv_upto(peer.fd, mut peer.rx, 65536) catch {
+        std.sys.IoError { kind, .. } => return kind == .WouldBlock
+    }
+    if n == 0 { return false }
+    let off: u64 = 0
+    while peer.rx.len()-off >= 4 {
+        let size = std.bytes.load_u32_be(peer.rx.view_of(),off).to_u64()
+        if size < 7 || size > 1049093 { return false }
+        let end = off + 4 + size
+        if end > peer.rx.len() { break }
+        if !dispatch(mut outs,i,mut cache,peer.rx.view_range(off,end),mut serial,mut mesh,now) || outs[i].dead { return false }
+        off = end
+    }
+    if off > 0 { peer.rx.consume(off); peer.partial = 0 }
+    if !peer.rx.is_empty() && peer.partial == 0 { peer.partial = now }
+    true
+}
+
+priv fn flush(mut p: Peer, mut out: Output, mut poll: std.sys.Poller, now: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll } {
+    while out.sent < out.tx.len() {
+        let sent = std.sys.Net.send_from(p.fd,out.tx,out.sent) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .WouldBlock { return false }
+                0
+            }
+        }
+        if sent == 0 { break }
+        out.sent += sent
+        out.blocked = 0
+    }
+    if out.sent == out.tx.len() { out.tx.clear(); out.sent = 0 }
+    let pending = !out.tx.is_empty()
+    if pending && out.blocked == 0 { out.blocked = now }
+    if pending != p.writing {
+        let flags = std.sys.Interest.of(.Readable)
+        if pending { flags = flags.with(.Writable) }
+        if (try std.sys.Poll.modify_fd(mut poll,p.fd.borrow(),std.sys.Token { raw: p.token },flags)) is .Err { return false }
+        p.writing = pending
+    }
+    true
+}
+
+priv fn accept_peer(listener: std.os.Fd, mut poll: std.sys.Poller, mut peers: Vec<Peer>, mut outs: Vec<Output>, token: u64)
+    needs { std.sys.Net, std.sys.Poll } {
+    let .Ok(fd) = try std.sys.Net.accept_nonblocking(listener) else { return }
+    install(move fd,std.bytes.Bytes.new(),mut poll,mut peers,mut outs,token)
+}
+
+priv fn install(move fd: std.os.Fd, move rx: std.bytes.Bytes, mut poll: std.sys.Poller, mut peers: Vec<Peer>, mut outs: Vec<Output>, token: u64, link: bool = false)
+    needs { std.sys.Net, std.sys.Poll } {
+    let routes: u64 = 0
+    for o in outs { if o.remote != 0 || o.dial != 0 { routes += 1 } }
+    if peers.len() >= 68 || (!link && peers.len()-routes >= 64) || (try std.sys.Net.set_nonblocking(fd,true)) is .Err ||
+        (try std.sys.Poll.register_fd(mut poll,fd.borrow(),std.sys.Token { raw: token },std.sys.Interest.of(.Readable))) is .Err {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    peers.push(Peer { fd: move fd, token, rx })
+    outs.push(Output { tx: std.bytes.Bytes.new() })
+}
+
+/// Run one ephemeral broker. Peer indices stay aligned with output slots.
+/// Poll tokens never repeat when an old connection disappears.
+pub fn serve(addr: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(addr,.{})?
+    let socket: Option<std.os.Fd> = .Some(move listener)
+    defer close_listener(move socket)
+    if socket is .Some(fd) { std.sys.Net.set_nonblocking(fd,true)? }
+    let inbox = std.sync.Channel.new<Incoming>(1)
+    defer discard_inbox(move inbox)
+    run(socket,inbox,[],0)?
+}
+
+pub linear struct Incoming { pub fd: std.os.Fd, pub rx: std.bytes.Bytes }
+
+pub fn discard_inbox(move inbox: std.sync.Channel<Incoming>) needs { std.sys.Net } {
+    inbox.close_drain(|move item: Incoming| {
+        let Incoming { fd, rx } = move item
+        std.sys.Net.close_quiet(move fd)
+    })
+}
+
+/// The combined server sends classified sockets with their first five bytes.
+pub fn run(socket: Option<std.os.Fd>, inbox: std.sync.Channel<Incoming>, members: Vec<std.sys.SocketAddr>, me: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    if socket is .Some(listener) {
+        std.sys.Poll.register_fd(mut poll,listener.borrow(),std.sys.Token { raw: 0 },std.sys.Interest.of(.Readable))?
+    }
+    let peers: Vec<Peer> = []
+    defer shutdown(move peers)
+    let outs: Vec<Output> = []
+    let events: Vec<std.sys.PollEvent> = []
+    let mesh = Mesh { me, group: "v2" }
+    for addr in members { mesh.group.push(".${addr.port()}") }
+    let cache = Routes { key: std.bytes.Bytes.new() }
+    let serial: u64 = 0
+    let token: u64 = 0
+    loop {
+        if socket.is_none() {
+            if inbox.is_closed() { return }
+            while inbox.len() > 0 {
+                match move inbox.try_recv() {
+                    .Ok(item) => {
+                        let Incoming { fd, rx } = move item
+                        token += 1
+                        let link = rx.view_of()[4] == 7
+                        let idx = peers.len()
+                        install(move fd,move rx,mut poll,mut peers,mut outs,token,link)
+                        if peers.len() > idx { peers[idx].partial = std.sys.Clock.now() }
+                    }
+                    .Err(_) => break
+                }
+            }
+        }
+        maintain(mut mesh,members,mut poll,mut peers,mut outs,mut token,std.sys.Clock.now())
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poll,mut events,.Some(if socket.is_none() { 1000000 } else { 1000000000 }))?
+        let now = std.sys.Clock.now()
+        for event in events {
+            if event.token.raw == 0 {
+                token += 1
+                if socket is .Some(listener) { accept_peer(listener,mut poll,mut peers,mut outs,token) }
+                continue
+            }
+            for i in 0..peers.len() {
+                if peers[i].token != event.token.raw || outs[i].dead { continue }
+                if !receive(mut peers[i],mut cache,mut outs,i,mut serial,mut mesh,now) { outs[i].dead = true }
+                break
+            }
+            // Give a busy subscriber a chance to drain between ready publishers.
+            if events.len() > 1 {
+                for j in 0..peers.len() {
+                    if !outs[j].dead && outs[j].tx.len() - outs[j].sent >= 262144 &&
+                        !flush(mut peers[j],mut outs[j],mut poll,now) { outs[j].dead = true }
+                }
+            }
+        }
+        let i: u64 = 0
+        while i < peers.len() {
+            if !outs[i].dead && (peers[i].partial == 0 || now - peers[i].partial < 5000000000) &&
+                (outs[i].blocked == 0 || now - outs[i].blocked < 5000000000) &&
+                flush(mut peers[i],mut outs[i],mut poll,now) { i += 1; continue }
+            if me != 0 && outs[i].remote == 0 {
+                for j in 0..outs[i].subs.len() {
+                    let sub = outs[i].subs[j].clone()
+                    withdraw(mut mesh,mut outs,sub)
+                }
+            }
+            std.sys.Poll.deregister_fd(mut poll,peers[i].fd.borrow()) ?? ()
+            invalidate(mut cache)
+            if (try outs.swap_remove(i)) is .Err { return }
+            match move try peers.swap_remove(i) {
+                .Ok(p) => close_peer(move p)
+                .Err(_) => return
+            }
+        }
+    }
+}
+
+priv fn close_listener(move socket: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move socket {
+        .Some(fd) => std.sys.Net.close_quiet(move fd)
+        .None => {}
+    }
+}
+pub linear struct Worker {
+    pub inbox: std.sync.Channel<Incoming>,
+    pub members: Vec<std.sys.SocketAddr>,
+    pub me: u64,
+}
+
+pub fn start(move inbox: std.sync.Channel<Incoming>,members: Vec<std.sys.SocketAddr>, me: u64) -> std.sys.Thread<()>
+    needs { std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+    let job = Worker { inbox: move inbox, members: members.clone(), me: me }
+    match move std.sys.Thread.spawn(move job, { move owned =>
+        if !worker_loop(move owned) { std.sys.Process.exit(1) }
+    }) {
+        .Ok(handle) => move handle
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error } = move err
+            let Worker { inbox: returned, .. } = move arg
+            discard_inbox(move returned)
+            fail error
+        }
+    }
+}
+
+pub fn transfer(sink: std.sync.Sink<Incoming>,move fd: std.os.Fd, move bytes: std.bytes.Bytes)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+        match move sink.try_send(Incoming { fd: move fd, rx: move bytes }) {
+            .Ok(_) => {}
+            .Err(error) => match move error {
+                .Full { item } => {
+                    let Incoming { fd: dropped, rx } = move item
+                    std.sys.Net.close_quiet(move dropped)
+                }
+                .Closed { item } => {
+                    let Incoming { fd: dropped, rx } = move item
+                    std.sys.Net.close_quiet(move dropped)
+                    fail std.sys.IoError { kind: .Invalid, path: "core" }
+                }
+            }
+        }
+}
+
+pub fn worker_loop(move job: Worker) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Worker { inbox, members, me } = move job
+    defer discard_inbox(move inbox)
+    let socket: Option<std.os.Fd> = .None
+    defer close_listener(move socket)
+    (try run(socket,inbox,members,me)) is .Ok && inbox.is_closed()
+}

@@ -1,0 +1,109 @@
+namespace bloodstream
+
+priv fn ping(subject: str, payload: str) -> Option<str> {
+    .Some("$subject $payload")
+}
+
+@derive(std.Json, Copy)
+priv struct Sample { index: u64 }
+
+impl Routed for Sample { fn topic(s: Self) -> str { "evt.sample.${s.index}" } }
+
+pub fn demo(args: Vec<str>)
+    needs { std.sys.Fs, http.Client, std.sys.Stdio }
+    fails { std.sys.IoError, http.ClientError, Corrupt, InvalidSubject, Conflict, BadEvent, NotFound, std.json.Bad } {
+    if args.len() != 3 {
+        std.sys.Stdio.write_out("Usage: bloodstream batch|check_batch|bench|auto|restore|seed|archive|append|read|recent|filtered DIRECTORY BUCKET_URL\n")?
+        return
+    }
+    let root = args[1]
+    let bucket = args[2]
+    if args[0] == "one" || args[0] == "grouped" {
+        let log = typed<Sample>(create(root, bucket, 64)?)?
+        let batch: Vec<Sample> = []
+        let expected: u64 = 0
+        for i in 1..=257 {
+            batch.push(Sample { index: i })
+            if args[0] == "one" || batch.len() == 16 || i == 257 {
+                expected = log.commit("evt.sample.*", expected, batch)?
+                batch.clear()
+            }
+        }
+        return
+    }
+    if args[0] == "batch" {
+        let log = typed<Sample>(create(root, bucket, 2)?)?
+        let batch: Vec<Sample> = []
+        for i in 1..=5 { batch.push(Sample { index: i }) }
+        let _ = log.commit("evt.sample.*", 0, batch)?
+        let _ = log.archive()?
+        return
+    }
+    if args[0] == "check_batch" {
+        let log = typed<Sample>(restore(root, bucket)?)?
+        let entries = log.read("evt.sample.*")?
+        if entries.len() != 5 { fail Corrupt {} }
+        for item in entries {
+            if item.event.index != item.sequence { fail Corrupt {} }
+        }
+        let last = log.commit("evt.sample.*", 5, [Sample { index: 6 }])?
+        std.sys.Stdio.write_out("Typed batch restored, next sequence $last\n")?
+        return
+    }
+    if args[0] == "auto" {
+        let stream = create(root, bucket, 2)?
+        for payload in ["first", "second"] {
+            let status = stream.append_tiered("evt.auto.post", payload)?
+            if status is .RetryNeeded { std.sys.Stdio.write_out("Committed locally, retry archive\n")? }
+            if status is .Checkpointed { std.sys.Stdio.write_out("Checkpointed\n")? }
+        }
+        return
+    }
+    if args[0] == "bench" {
+        let stream = create(root, bucket, 64)?
+        for i in 0..257 {
+            let topic = if i % 64 < 16 { "evt.red.post" } else { "evt.blue.post" }
+            let _ = stream.append(topic, "record $i: repeated text to measure storage across hot and cold tiers")?
+        }
+        return
+    }
+    if args[0] == "seed" {
+        let router = Router {}
+        router.respond("rpc.*", ping)?
+        let reply = router.request("rpc.ping", "pong")? ?? "missing"
+        std.sys.Stdio.write_out("$reply\n")?
+        let stream = create(root, bucket, 2)?
+        let red = router.subscribe("evt.red.>")?
+        let _ = router.publish_to(mut stream, "evt.red.post", "hello")?
+        let _ = router.publish_to(mut stream, "evt.red.react", "🩸")?
+        let _ = router.publish_to(mut stream, "evt.blue.post", "world")?
+        let _ = router.publish_to(mut stream, "evt.blue.edit", "world!")?
+        let live = router.drain(red)?
+        std.sys.Stdio.write_out("Live red inbox: ${live.len()} messages\n")?
+        return
+    }
+    if args[0] == "restore" {
+        let _ = restore(root, bucket)?
+        std.sys.Stdio.write_out("Restored from S3 checkpoint\n")?
+        return
+    }
+    let stream = recover(root, bucket)?
+    if args[0] == "archive" {
+        let n = stream.archive()?
+        std.sys.Stdio.write_out("Verified and evicted $n segments\n")?
+        return
+    }
+    if args[0] == "append" {
+        let _ = stream.append("evt.red.post", "back online")?
+        let _ = stream.append("evt.blue.react", "🔥")?
+        let _ = stream.append("evt.red.edit", "in the tail")?
+        return
+    }
+    let pattern = if args[0] == "filtered" { "evt.red.>" } else { "evt.>" }
+    let start: u64 = if args[0] == "recent" { 5 } else { 1 }
+    let result = stream.replay(pattern, start)?
+    for record in result.records {
+        std.sys.Stdio.write_out("${record.sequence} ${record.subject} ${record.payload}\n")?
+    }
+    std.sys.Stdio.write_out("records=${result.records.len()} remote=${result.remote_reads} local=${result.local_reads}\n")?
+}

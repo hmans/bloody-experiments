@@ -1,0 +1,136 @@
+namespace bloodflow
+
+// R3's ordered membership defines identity and dial direction. No leader
+// or durable state participates in Bloodflow routing.
+@derive(Copy)
+priv struct Interest { wire: u32, count: u32 }
+priv struct Mesh {
+    local: Map<str,Interest> = Map.new(),
+    me: u64, group: str = "", next: u64 = 0, beat: u64 = 0, generation: u64 = 0,
+}
+
+priv fn control(mut out: Output, op: u8, id: u32, name: str = "", extra: str = "") {
+    let n = 7 + name.len() + extra.len()
+    if !room(mut out,4+n) { return }
+    out.tx.push_u32_be(n.to_u32())
+    out.tx.push_byte(op)
+    out.tx.push_byte(name.len().to_u8())
+    out.tx.push_byte(extra.len().to_u8())
+    out.tx.push_u32_be(id)
+    out.tx.push_str(name)
+    out.tx.push_str(extra)
+}
+
+// A space cannot occur in a validated pattern or queue. Every lifetime
+// of this pair gets a fresh wire ID. Plain interest has weight one.
+priv fn announce(mut out: Output, sub: Sub, count: u32) {
+    if count == 0 { control(mut out,9,sub.wire); return }
+    let size = 11 + sub.pattern.len() + sub.queue.len()
+    if !room(mut out,size+4) { return }
+    out.tx.push_u32_be(size.to_u32())
+    out.tx.push_byte(8)
+    out.tx.push_byte(sub.pattern.len().to_u8())
+    out.tx.push_byte(sub.queue.len().to_u8())
+    out.tx.push_u32_be(sub.wire)
+    out.tx.push_str(sub.pattern)
+    out.tx.push_str(sub.queue)
+    out.tx.push_u32_be(if sub.queue.is_empty() { 1 } else { count })
+}
+
+priv fn advertise(mut outs: Vec<Output>, sub: Sub, count: u32) {
+    for out in mut outs {
+        if out.remote != 0 && !out.dead { announce(mut out,sub,count) }
+    }
+}
+
+priv fn register(mut mesh: Mesh,mut outs: Vec<Output>,mut sub: Sub) -> bool {
+    let key = "${sub.pattern} ${sub.queue}"
+    let item = mesh.local.lookup(key) ?? Interest { wire: 0, count: 0 }
+    if item.count == 0 {
+        if mesh.generation == 4294967295 { return false }
+        mesh.generation += 1
+        item.wire = mesh.generation.to_u32()
+    }
+    sub.wire = item.wire
+    item.count += 1
+    if item.count == 1 || !sub.queue.is_empty() { advertise(mut outs,sub,item.count) }
+    mesh.local.insert(key,item)
+    true
+}
+
+priv fn withdraw(mut mesh: Mesh,mut outs: Vec<Output>,sub: Sub) {
+    let key = "${sub.pattern} ${sub.queue}"
+    let .Some(item) = mesh.local.lookup(key) else { return }
+    item.count -= 1
+    if item.count == 0 || !sub.queue.is_empty() { advertise(mut outs,sub,item.count) }
+    if item.count == 0 { let _ = mesh.local.remove(key) }
+    else { mesh.local.insert(key,item) }
+}
+
+priv fn hello(mut outs: Vec<Output>,i: u64, mesh: Mesh, id: u64, name: [u8], now: u64) -> bool {
+    if mesh.me == 0 || id == 0 || id > 3 || id == mesh.me || !outs[i].fresh { return false }
+    let .Ok(group) = try std.bytes.to_str_ascii(name) else { return false }
+    if group != mesh.group { return false }
+    if outs[i].dial == 0 {
+        if id < mesh.me { return false }
+        control(mut outs[i],7,mesh.me.to_u32(),mesh.group)
+    } else if outs[i].dial != id { return false }
+    for j in 0..outs.len() {
+        if outs[j].remote == id { outs[j].dead = true }
+    }
+    outs[i].remote = id
+    outs[i].seen = now
+    outs[i].fresh = false
+    let seen: Map<u32,bool> = Map.new()
+    for j in 0..outs.len() {
+        if outs[j].dead || outs[j].remote != 0 { continue }
+        for k in 0..outs[j].subs.len() {
+            let sub = outs[j].subs[k].clone()
+            if seen.lookup(sub.wire).is_some() { continue }
+            seen.insert(sub.wire,true)
+            let .Some(item) = mesh.local.lookup("${sub.pattern} ${sub.queue}") else { return false }
+            announce(mut outs[i],sub,item.count)
+        }
+    }
+    true
+}
+
+priv fn maintain(mut mesh: Mesh,members: Vec<std.sys.SocketAddr>,mut poll: std.sys.Poller,
+    mut peers: Vec<Peer>,mut outs: Vec<Output>,mut token: u64,now: u64)
+    needs { std.sys.Net, std.sys.Poll } {
+    if mesh.me == 0 || now < mesh.next { return }
+    mesh.next = now + 250000000
+    for out in mut outs {
+        if out.remote == 0 && out.dial == 0 { continue }
+        if now - out.seen > 3000000000 { out.dead = true }
+        else if out.remote != 0 && now >= mesh.beat { control(mut out,11,0) }
+    }
+    if now >= mesh.beat { mesh.beat = now + 1000000000 }
+    for id in 1..mesh.me {
+        if (outs.any { o => o.dial == id }) { continue }
+        let .Ok(fd) = try std.sys.Net.connect(members[id-1],.Some(std.os.Timespec { sec: 0,nsec: 5000000 })) else { continue }
+        token += 1
+        let idx = outs.len()
+        install(move fd,std.bytes.Bytes.new(),mut poll,mut peers,mut outs,token,true)
+        if outs.len() > idx {
+            outs[idx].dial = id
+            outs[idx].seen = now
+            control(mut outs[idx],7,mesh.me.to_u32(),mesh.group)
+        }
+    }
+}
+
+// Report only metadata. Counters reset on link replacement.
+priv fn report(mut outs: Vec<Output>,i: u64,id: u32) {
+    let count: u64 = 0
+    let sent: u64 = 0
+    let received: u64 = 0
+    for o in outs {
+        if o.remote == id.to_u64() && !o.dead {
+            count = o.subs.len()+1
+            sent = o.forwarded
+            received = o.received
+        }
+    }
+    control(mut outs[i],17,count.to_u32(),"$sent","$received")
+}

@@ -1,0 +1,100 @@
+namespace bloodychat
+
+// One newline-delimited JSON request per connection. Never log client data.
+priv fn receive(fd: std.os.Fd) -> Option<Command> needs { std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.new()
+    let began = std.sys.Clock.now()
+    while buf.len() < 16384 && std.sys.Clock.now() - began < 1_000_000_000 {
+        let start = buf.len()
+        let n = std.sys.Net.recv_upto(fd, mut buf, 16384 - start) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .WouldBlock { return .None }
+                std.sys.Clock.sleep(.{ ns: 1_000_000 })
+                continue
+            }
+        }
+        if n == 0 { return .None }
+        for i in start..buf.len() {
+            if buf.view_of()[i] == 10 {
+                return (try std.json.decode_bytes<Command>(buf.view_of()[0..i])).ok()
+            }
+        }
+    }
+    .None
+}
+
+priv fn respond(fd: std.os.Fd, response: str) needs { std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(response)
+    buf.push_byte(10)
+    let began = std.sys.Clock.now()
+    let sent: u64 = 0
+    while sent < buf.len() && std.sys.Clock.now() - began < 1_000_000_000 {
+        let n = std.sys.Net.send_from(fd, buf, sent) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .WouldBlock { return }
+                std.sys.Clock.sleep(.{ ns: 1_000_000 })
+                continue
+            }
+        }
+        if n == 0 { return }
+        sent += n
+    }
+}
+
+priv fn serve(move chat: Chat, addr: std.sys.SocketAddr)
+    needs { Journal, std.sys.Net, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let state = make_hub(move chat)
+    defer shutdown(move state)
+    let listener = std.sys.Net.listen(addr, .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.write_out("BloodyChat ready\n")?
+    loop {
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        if (try std.sys.Net.set_nonblocking(fd, true)) is .Err { continue }
+        let request = receive(fd)
+        let response = if request is .Some(cmd) {
+            let .Some(value) = state.with(|mut hub: Hub| -> Option<str> { (try execute(mut hub, cmd)).ok() }) else {
+                respond(fd, reply("unavailable", 0))
+                return
+            }
+            value.clone()
+        } else { reply("invalid", 0) }
+        respond(fd, response)
+    }
+}
+
+pub fn main() fails { std.sys.IoError, bloodstream.InvalidSubject, bloodstream.Corrupt, bloodstream.BadEvent,
+    std.json.Bad, http.RouteConflict, http.ClientError, std.Malformed, LimitExceeded } {
+    provide { tls.Disabled, http.Client.Host } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            reaction_demo()?
+            return
+        }
+        let browser = args.len() == 3 && args[0] == "web"
+        if !browser && args.len() != 2 {
+            std.sys.Stdio.write_out("Usage: bloodychat [web] DIRECTORY PORT\n")?
+            return
+        }
+        let root = args[args.len() - 2]
+        let addr = std.sys.SocketAddr.parse("127.0.0.1:${args[args.len() - 1]}")?
+        let lock = std.sys.Fs.lock_path("$root/writer.lock")?
+        defer lock.release()
+        let stream = if std.sys.Fs.exists("$root/manifest.json")? {
+            bloodstream.recover(root, "")?
+        } else {
+            bloodstream.create(root, "", 4)?
+        }
+        let log = bloodstream.typed<Fact>(stream)?
+        let chat = Chat {}
+        for item in log.read(">")? { apply_entry(mut chat, item) }
+        provide { Embedded(move log) } {
+            if browser { web(move chat, addr)? } else { serve(move chat, addr)? }
+            // Both listeners return on a journal failure. A supervisor must reopen the store.
+            fail unavailable()
+        }
+    }
+}

@@ -1,0 +1,15 @@
+.context/
+.venv/
+bin/
+__pycache__/
+node_modules/
+dist/
+bloodychat/assets.blood
+bloodychat/bloodychat
+bloodstream/bloodstream
+bloodflow/bloodflow
+bloodflow/bloodflow-small
+benchmarks/mesh/load
+benchmarks/mesh/paced
+benchmarks/opt/wild
+*.log

@@ -1,0 +1,26 @@
+namespace bloodstream
+
+test "speculative revisions apply to whole client batches in order" {
+    let heads: Map<str, u64> = Map.new()
+    heads.insert("a.old", 2)
+    let g = Group {}
+    let x = Write { subject: "a.x", payload: "value" }
+    let y = Write { subject: "b.y", payload: "other" }
+    let req = Request { v: 1, op: "commit", filter: "a.>", expected: 2, batch: [x.clone(), x.clone()] }
+    stage(mut g, heads, 2, req, 100)
+    assert g.replies[0].first == 3 && g.replies[0].head == 4
+    stage(mut g, heads, 2, req, 100)
+    assert g.replies[1].status == "conflict" && g.replies[1].actual == 4
+    req.expected = 4
+    req.batch.push(y)
+    stage(mut g, heads, 2, req, 100)
+    assert g.replies[2].status == "invalid" && g.writes.len() == 2
+    req.batch = [x]
+    req.cursor = .Some(2)
+    stage(mut g, heads, 2, req, 100)
+    assert g.replies[3].status == "conflict" && g.replies[3].head == 4
+    req.cursor = .Some(4)
+    stage(mut g, heads, 2, req, 100)
+    assert g.replies[4].status == "ok" && g.replies[4].first == 5 && g.replies[4].head == 5
+    assert g.writes.len() == 3 && g.heads.len() == 1 && heads.len() == 1
+}

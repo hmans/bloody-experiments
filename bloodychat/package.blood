@@ -1,0 +1,10 @@
+Package {
+ name: "bloodychat"
+ version: "0.1.0"
+ entry: "bloodychat.main"
+ deps: [
+ Dep { name: "bloodstream", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+ Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+ Dep { name: "tls", source: .Blood, caps: [.Fs] }
+ ]
+}

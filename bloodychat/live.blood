@@ -1,0 +1,207 @@
+namespace bloodychat
+
+@derive(std.Json)
+priv struct Watch { actor: str, room: str, signals: bool = false }
+
+@derive(std.Json, Copy)
+priv struct Typing { typing: bool }
+
+priv linear struct Peer {
+    fd: std.os.Fd,
+    rx: std.bytes.Bytes,
+    tx: std.bytes.Bytes,
+    watch: Option<Watch> = .None,
+    connected: u64,
+    last_seen: u64,
+    last_ping: u64,
+    typing_until: u64 = 0,
+    visible: str = "",
+    closing: bool = false,
+}
+
+priv linear struct Hub { chat: Chat, peers: Vec<Peer>, bus: Bus, exhausted: bool = false }
+
+priv fn close_peer(move p: Peer) needs { std.sys.Net } {
+    let Peer { fd, rx, tx, watch, connected, last_seen, last_ping, typing_until, visible, closing } = move p
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn shutdown(move state: std.sync.Mutex<Hub>) needs { std.sys.Net } {
+    let Hub { chat, peers, bus, .. } = state.into_inner()
+    close_bus(move bus)
+    loop {
+        match move peers.into_empty() {
+            .Ok(()) => break
+            .Err(rest) => {
+                peers = move rest
+                match move peers.try_pop() {
+                    .Some(p) => close_peer(move p)
+                    .None => continue
+                }
+            }
+        }
+    }
+}
+
+priv fn make_hub(move initial: Chat, seeds: Vec<std.sys.SocketAddr> = [], source: u64 = 0) -> std.sync.Mutex<Hub> {
+    std.sync.Mutex.new(Hub { chat: move initial, peers: [], bus: new_bus(seeds,source) })
+}
+
+priv fn upgrade(req: http.Request) -> http.Outcome {
+    let accept = http.websocket_accept_key(req.header("sec-websocket-key") ?? "")
+    if accept.is_empty() || (req.header("sec-websocket-version") ?? "") != "13" ||
+        std.text.ascii_lower_str(req.header("upgrade") ?? "") != "websocket" {
+        return .Reply(http.Response.status(400))
+    }
+    let head = http.ResponseHead.new(101)
+    if (try head.headers.set("Connection","Upgrade")) is .Err ||
+        (try head.headers.set("Upgrade","websocket")) is .Err ||
+        (try head.headers.set("Sec-WebSocket-Accept",accept)) is .Err { return .Abort }
+    .Upgrade { head }
+}
+
+priv fn attach(mut hub: Hub, move detached: http.DetachedConn) -> Option<http.DetachedConn>
+    needs { std.sys.Net, std.sys.Clock } {
+    if hub.peers.len() >= 128 { return .Some(move detached) }
+    match move detached.into_fd() {
+        .Err(left) => return .Some(move left)
+        .Ok(pair) => {
+            let (fd, rx) = move pair
+            if (try std.sys.Net.set_nonblocking(fd, true)) is .Err {
+                std.sys.Net.close_quiet(move fd)
+                return .None
+            }
+            let now = std.sys.Clock.now()
+            hub.peers.push(Peer { fd: move fd, rx: move rx, tx: std.bytes.Bytes.new(), connected: now, last_seen: now, last_ping: now })
+            .None
+        }
+    }
+}
+
+// Limit pending data for any slow peer. A reconnect always starts with a snapshot.
+priv fn queue(mut p: Peer, text: str) {
+    if p.closing { return }
+    if p.tx.len() + text.len() > 4194304 {
+        p.closing = true
+        p.tx.clear()
+        return
+    }
+    http.ws_encode_frame_into(mut p.tx, true, 1, std.bytes.of_str(text), .None)
+}
+
+priv fn flush(mut p: Peer) needs { std.sys.Net } {
+    if p.tx.is_empty() { return }
+    let sent = std.sys.Net.send_from(p.fd, p.tx, 0) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .WouldBlock { p.closing = true; p.tx.clear() }
+            return
+        }
+    }
+    p.tx.consume(sent)
+}
+
+priv fn snapshot(mut p: Peer, chat: Chat, watch: Watch) {
+    let room = chat.rooms.lookup(watch.room) ?? Room {}
+    // A membership snapshot can remove a name even if it rejoins in the same tick.
+    p.visible = ""
+    if !room.members.contains(watch.actor) { p.typing_until = 0 }
+    let state = if room.members.contains(watch.actor) { std.json.encode(room) }
+        else { reply("forbidden", room.revision) }
+    let names = std.json.encode(chat.rooms.keys_view().to_vec())
+    // A snapshot larger than the queue must not trap a reconnecting client.
+    // Send a barrier instead. The UI buffers later frames until the HTTP read finishes.
+    if state.len() + names.len() > 524288 {
+        queue(mut p, "{\"resync\":true}")
+    } else {
+        queue(mut p, "{\"rooms\":$names,\"state\":$state}")
+    }
+}
+
+// Runs under the same lock as execute. A post sends only the newly committed message.
+priv fn publish_change(mut hub: Hub, fact: Fact) needs { std.sys.Net } {
+    for i in 0..hub.peers.len() {
+        notify(mut hub.peers[i], hub.chat, fact)
+    }
+}
+
+priv fn notify(mut p: Peer, chat: Chat, fact: Fact) needs { std.sys.Net } {
+    let .Some(room) = chat.rooms.get_view(fact.room) else { return }
+    let .Some(w) = p.watch.clone() else { return }
+    if w.room == fact.room {
+        if fact.kind == .Created { return }
+        if fact.kind == .Posted && room.members.contains(w.actor) {
+            let msg = std.json.encode(room.messages[room.messages.len() - 1])
+            queue(mut p, "{\"message\":$msg}")
+        } else {
+            snapshot(mut p, chat, w)
+        }
+    } else if fact.kind == .Created {
+        queue(mut p, "{\"created\":${std.json.encode(fact.room)}}")
+    }
+    flush(mut p)
+}
+
+priv fn pump(mut p: Peer, chat: Chat, now: u64) -> bool needs { std.sys.Net } {
+    if now - p.last_seen > 45000000000 || (p.watch.is_none() && now - p.connected > 8000000000) { return false }
+    if !p.closing {
+        let n = std.sys.Net.recv_upto(p.fd, mut p.rx, 4096) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .WouldBlock { return false }
+                1
+            }
+        }
+        if n == 0 { return false }
+    }
+    while !p.closing && p.rx.len() > 0 {
+        let decoded = http.ws_decode_frame(p.rx.view_of(), 512)
+        if decoded is .Incomplete { break }
+        let .Frame { frame, consumed } = decoded else { return false }
+        if !frame.masked || !frame.fin { return false }
+        p.rx.consume(consumed)
+        p.last_seen = now
+        match frame.opcode {
+            1 => {
+                if p.watch is .Some(active) {
+                    let .Ok(t) = try std.json.decode_bytes<Typing>(frame.payload) else { return false }
+                    if active.signals && member(chat,active.room,active.actor) {
+                        p.typing_until = if t.typing { now + 3000000000 } else { 0 }
+                    }
+                    continue
+                }
+                let .Ok(w) = try std.json.decode_bytes<Watch>(frame.payload) else { return false }
+                if !token(w.actor) || !token(w.room) { return false }
+                snapshot(mut p, chat, w)
+                p.watch = .Some(w.clone())
+            }
+            8 => {
+                http.ws_encode_frame_into(mut p.tx, true, 8, [], .None)
+                p.closing = true
+            }
+            9 => http.ws_encode_frame_into(mut p.tx, true, 10, frame.payload, .None)
+            10 => {}
+            _ => return false
+        }
+    }
+    if p.tx.len() > 4194304 { return false }
+    if !p.closing && now - p.last_ping >= 15000000000 {
+        http.ws_encode_frame_into(mut p.tx, true, 9, [], .None)
+        p.last_ping = now
+    }
+    flush(mut p)
+    !p.closing || !p.tx.is_empty()
+}
+
+priv fn maintain(mut hub: Hub) needs { std.sys.Net, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let i: u64 = 0
+    while i < hub.peers.len() {
+        if pump(mut hub.peers[i], hub.chat, now) { i += 1 }
+        else {
+            match move try hub.peers.swap_remove(i) {
+                .Ok(p) => close_peer(move p)
+                .Err(_) => return
+            }
+        }
+    }
+    presence(mut hub,now)
+}

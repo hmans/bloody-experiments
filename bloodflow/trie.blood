@@ -1,0 +1,37 @@
+namespace bloodflow
+
+// Token edges are literal or '*'. A terminal '>' needs one remaining token.
+priv struct Branch {
+    children: Map<str,u64> = Map.new(), star: u64 = 0,
+    rest: Vec<Target> = [], ends: Vec<Target> = [],
+}
+
+priv fn add_pattern(mut nodes: Vec<Branch>, pattern: str, target: Target) {
+    if nodes.is_empty() { nodes.push(Branch {}) }
+    let at: u64 = 0
+    for part in pattern.split(".") {
+        if part == ">" { nodes[at].rest.push(target); return }
+        let star = part == "*"
+        let next = if star { nodes[at].star } else { nodes[at].children.lookup(part) ?? 0 }
+        if next == 0 {
+            next = nodes.len()
+            nodes.push(Branch {})
+            if star { nodes[at].star = next }
+            else { nodes[at].children.insert(part.clone(),next) }
+        }
+        at = next
+    }
+    nodes[at].ends.push(target)
+}
+
+priv fn collect(nodes: Vec<Branch>, at: u64, parts: Vec<str>, depth: u64, mut found: Vec<Target>) {
+    if depth == parts.len() {
+        for t in nodes[at].ends { found.push(t) }
+        return
+    }
+    for t in nodes[at].rest { found.push(t) }
+    if nodes[at].star != 0 { collect(nodes,nodes[at].star,parts,depth+1,mut found) }
+    if nodes[at].children.lookup(parts[depth]) is .Some(next) {
+        collect(nodes,next,parts,depth+1,mut found)
+    }
+}

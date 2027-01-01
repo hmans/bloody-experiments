@@ -1,0 +1,194 @@
+namespace bloodychat
+
+@derive(std.Json, std.Eq, Copy)
+priv enum Kind { Created, Joined, Left, Posted }
+
+@derive(std.Json)
+priv struct Fact {
+    kind: Kind,
+    room: str,
+    actor: str,
+    body: str = "",
+    id: str = "",
+}
+
+impl bloodstream.Routed for Fact {
+    fn topic(f: Self) -> str {
+        let name = match f.kind {
+            .Created => "created"
+            .Joined => "joined"
+            .Left => "left"
+            .Posted => "posted"
+        }
+        "room.${f.room}.$name"
+    }
+}
+
+@derive(std.Json)
+priv struct Command {
+    op: str,
+    room: str,
+    actor: str,
+    expected: u64 = 0,
+    body: str = "",
+    id: str = "",
+}
+
+@derive(std.Json)
+priv struct Message { sequence: u64, actor: str, body: str, id: str }
+
+@derive(std.Json)
+priv struct Room {
+    revision: u64 = 0,
+    members: Vec<str> = [],
+    messages: Vec<Message> = [],
+}
+
+priv struct Chat {
+    cursor: u64 = 0,
+    uncertain: bool = false,
+    rooms: Map<str, Room> = Map.new(),
+}
+
+// Apply committed events identically during recovery and after a command.
+priv fn project(mut room: Room, item: bloodstream.Entry<Fact>) {
+    let f = item.event
+    match f.kind {
+        .Created => {}
+        .Joined => room.members.push(f.actor.clone())
+        .Left => {
+            let kept: Vec<str> = []
+            for name in room.members {
+                if name != f.actor { kept.push(name.clone()) }
+            }
+            room.members = kept
+        }
+        .Posted => room.messages.push(Message {
+            sequence: item.sequence, actor: f.actor.clone(), body: f.body.clone(), id: f.id.clone(),
+        })
+    }
+    room.revision = item.sequence
+}
+
+priv fn apply_entry(mut chat: Chat, item: bloodstream.Entry<Fact>) {
+    let name = item.event.room
+    // Keep creation order stable for room lists and WebSocket snapshots.
+    let index = chat.rooms.ensure_str(name, Room {})
+    chat.rooms.with_value_mut(index, |mut room: Room| { project(mut room, item) })
+    chat.cursor = item.sequence
+}
+
+priv fn token(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 95 || c == 45) {
+            return false
+        }
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct Reply { status: str, revision: u64 }
+
+priv fn reply(status: str, revision: u64) -> str {
+    std.json.encode(Reply { status: status.clone(), revision })
+}
+
+priv fn decide(chat: Chat, cmd: Command, mut batch: Vec<Fact>) -> str {
+    if cmd.op == "list" && token(cmd.actor) {
+        let names: Vec<str> = []
+        for name in chat.rooms.keys_view() { names.push(name.clone()) }
+        return std.json.encode(names)
+    }
+    if !token(cmd.room) || !token(cmd.actor) { return reply("invalid", 0) }
+    let room = chat.rooms.lookup(cmd.room) ?? Room {}
+    let rev = room.revision
+    let member = room.members.contains(cmd.actor)
+    if cmd.op == "read" {
+        if !member { return reply("forbidden", rev) }
+        return std.json.encode(room)
+    }
+    if cmd.op == "post" && member && token(cmd.id) {
+        for msg in room.messages {
+            if msg.actor == cmd.actor && msg.id == cmd.id {
+                if msg.body != cmd.body { return reply("id_reused", rev) }
+                return reply("duplicate", rev)
+            }
+        }
+    }
+    if cmd.expected != rev { return reply("conflict", rev) }
+    let base = Fact { kind: .Joined, room: cmd.room.clone(), actor: cmd.actor.clone() }
+    match cmd.op {
+        "create" => {
+            if rev != 0 { return reply("exists", rev) }
+            batch.push(Fact { kind: .Created, room: cmd.room.clone(), actor: cmd.actor.clone() })
+            batch.push(base)
+        }
+        "join" => {
+            if rev == 0 { return reply("missing", 0) }
+            if member { return reply("already_joined", rev) }
+            batch.push(base)
+        }
+        "leave" => {
+            if !member { return reply("forbidden", rev) }
+            base.kind = .Left
+            batch.push(base)
+        }
+        "post" => {
+            if !member { return reply("forbidden", rev) }
+            if !token(cmd.id) || cmd.body.trim().is_empty() || cmd.body.len() > 4096 {
+                return reply("invalid", rev)
+            }
+            base.kind = .Posted
+            base.body = cmd.body.clone()
+            base.id = cmd.id.clone()
+            batch.push(base)
+        }
+        _ => return reply("invalid", rev)
+    }
+    ""
+}
+
+// Stay on a fixed commit boundary even if later pages see a newer head.
+priv fn catch_up(mut hub: Hub, target: u64) needs { Journal, std.sys.Net } fails { std.sys.IoError } {
+    if target < hub.chat.cursor { fail unavailable() }
+    while hub.chat.cursor < target {
+        let page = Journal.page(hub.chat.cursor + 1, target)?
+        if page.is_empty() { fail unavailable() }
+        for item in page {
+            apply_entry(mut hub.chat, item)
+            publish_change(mut hub, item.event)
+        }
+    }
+}
+
+priv fn refresh(mut hub: Hub) needs { Journal, std.sys.Net } fails { std.sys.IoError } {
+    let reset = hub.chat.uncertain
+    if reset && hub.bus.link.seeds.len() != 3 { fail unavailable() }
+    hub.chat.uncertain = true
+    let target = Journal.head(hub.chat.cursor,reset)?
+    catch_up(mut hub, target)?
+    hub.chat.uncertain = false
+}
+
+priv fn execute(mut hub: Hub, cmd: Command) -> str
+    needs { Journal, std.sys.Net } fails { std.sys.IoError } {
+    refresh(mut hub)?
+    let batch: Vec<Fact> = []
+    let answer = decide(hub.chat, cmd, mut batch)
+    if !answer.is_empty() { return answer }
+    hub.chat.uncertain = true
+    let ack = Journal.append("room.${cmd.room}.>", cmd.expected, hub.chat.cursor, batch)?
+    catch_up(mut hub, ack.head)?
+    hub.chat.uncertain = false
+    if ack.conflict {
+        // The winning room revision changed. Recognize an identical retry too.
+        batch.clear()
+        let result = decide(hub.chat, cmd, mut batch)
+        if result.is_empty() { hub.chat.uncertain = true; fail unavailable() }
+        return result
+    }
+    reply("ok", ack.head)
+}
