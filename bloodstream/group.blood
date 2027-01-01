@@ -10,12 +10,12 @@ priv struct Group {
     until: u64 = 0,
 }
 
-priv fn check_commit(heads: Map<str, u64>, pending: Group, base: u64, req: Request) -> Response {
+priv fn check_commit(heads: Map<str, u64>, pending: Group, base: u64, req: Request, scanned: Option<u64> = .None) -> Response {
     let head = base + pending.writes.len()
     let bad = Response { v: 1, status: "invalid", head }
     if req.batch.is_empty() || req.batch.len() > 128 || req.filter.len() > 256 { return bad }
     let .Ok(staged) = try last_matching(pending.heads, req.filter) else { return bad }
-    let actual = if staged > 0 { staged } else {
+    let actual = if staged > 0 { staged } else if scanned is .Some(found) { found } else {
         let .Ok(seq) = try last_matching(heads, req.filter) else { return bad }
         seq
     }
@@ -31,10 +31,10 @@ priv fn check_commit(heads: Map<str, u64>, pending: Group, base: u64, req: Reque
     Response { v: 1, status: "ok", first: head + 1, head: head + req.batch.len() }
 }
 
-priv fn stage(mut pending: Group, heads: Map<str, u64>, base: u64, req: Request, bytes: u64) {
+priv fn stage(mut pending: Group, heads: Map<str, u64>, base: u64, req: Request, bytes: u64, scanned: Option<u64> = .None) {
     let reply = if bytes > 900000 {
         Response { v: 1, status: "invalid", head: base + pending.writes.len() }
-    } else { check_commit(heads, pending, base, req) }
+    } else { check_commit(heads, pending, base, req, scanned) }
     if reply.status == "ok" {
         for item in req.batch {
             pending.writes.push(item.clone())
@@ -49,7 +49,7 @@ priv fn choose_group(mut b: Broker, mut subs: Vec<std.os.Fd>, pending: Group) ->
     needs { Peers, std.sys.Net, std.sys.Fs, std.sys.Clock, http.Client } fails { std.sys.IoError } {
     if pending.writes.is_empty() { return true }
     if !propose(mut b, pending.writes)? { return false }
-    sweep(mut subs, .Some(b.records.len()))
+    sweep(mut subs, .Some(sequence_head(b)))
     true
 }
 

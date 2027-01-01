@@ -24,7 +24,7 @@ priv fn open_broker(move stream: Stream) -> Broker
 
 priv fn dispatch(mut b: Broker, req: Request) -> Response
     needs { std.sys.Fs, http.Client, std.sys.Clock } fails { std.sys.IoError, Corrupt } {
-    let head = b.records.len()
+    let head = sequence_head(b)
     let bad = Response { v: 1, status: "invalid", head }
     if req.v != 1 { return bad }
     let clustered = !b.r.members.is_empty()
@@ -40,6 +40,12 @@ priv fn dispatch(mut b: Broker, req: Request) -> Response
     if req.op == "info" { return Response { v: 1, status: "ok", head } }
     if req.op == "replay" {
         if req.start == 0 || req.start > head + 1 { return bad }
+        if !b.r.vote.epoch.is_empty() {
+            let .Ok(rows) = try cold_page(b.r.dir,req.start) else {
+                return Response { v: 1, status: "unavailable", head }
+            }
+            return Response { v: 1, status: "ok", head, records: rows }
+        }
         let page: Vec<Record> = []
         let bytes: u64 = 0
         for i in req.start - 1..head {
@@ -71,7 +77,7 @@ priv fn dispatch(mut b: Broker, req: Request) -> Response
         b.heads.insert(item.subject.clone(), item.sequence)
         b.records.push(item.clone())
     }
-    Response { v: 1, status: "ok", first: head + 1, head: b.records.len() }
+    Response { v: 1, status: "ok", first: head + 1, head: sequence_head(b) }
 }
 
 /// One directory and one stream per process. Serialize compare-and-append and
@@ -103,7 +109,7 @@ priv fn run_server(root: str, addr: std.sys.SocketAddr, bucket: str, group: str)
     defer std.sync.Sink.release(move sink)
     let thread = bloodflow.start(move inbox,broker.r.members,broker.r.vote.id)?
     defer { sink.close(); std.sys.Thread.join(move thread) }
-    std.sys.Stdio.write_out("Bloodstream ready on port ${addr.port()} at sequence ${broker.records.len()}\n")?
+    std.sys.Stdio.write_out("Bloodstream ready on port ${addr.port()} at sequence ${sequence_head(broker)}\n")?
     let subs: Vec<std.os.Fd> = []
     defer close_subs(move subs)
     if clustered {
@@ -140,7 +146,7 @@ priv fn run_server(root: str, addr: std.sys.SocketAddr, bucket: str, group: str)
                     }
                 }
             } else if std.sys.Clock.now() >= broker.r.pulse {
-                sweep(mut subs, .Some(broker.records.len()))
+                sweep(mut subs, .Some(sequence_head(broker)))
                 broker.r.pulse = std.sys.Clock.now() + 1000000000
             }
         }
@@ -246,14 +252,14 @@ priv fn handle_client(mut links: Vec<Relay>,sink: std.sync.Sink<bloodflow.Incomi
     }
     if commit && b.r.leader {
         if clients.is_empty() { pending.until = std.sys.Clock.now() + 5000000 }
-        stage(mut pending, b.heads, b.records.len(), req, size)
+        stage_client(mut pending,b,req,size)
         clients.push(move fd)
         return
     }
     if req.v == 1 && req.op == "publisher" && req.group.is_empty() && !b.r.members.is_empty() {
         let available = b.r.leader && pubs.len() < 128
         let status = if available { "ok" } else { "unavailable" }
-        let ack = Response { v: 1, status, head: b.records.len() }
+        let ack = Response { v: 1, status, head: sequence_head(b) }
         if (try send_frame(fd, std.json.encode(ack), std.sys.Clock.now() + budget)) is .Ok && available {
             pubs.push(Publisher { fd: move fd, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() })
         } else { std.sys.Net.close_quiet(move fd) }
@@ -263,7 +269,7 @@ priv fn handle_client(mut links: Vec<Relay>,sink: std.sync.Sink<bloodflow.Incomi
         sweep(mut subs, .None)
         let full = subs.len() >= 32 || (!b.r.members.is_empty() && !b.r.leader)
         let status = if full { "unavailable" } else { "ok" }
-        let ack = Response { v: 1, status, head: b.records.len() }
+        let ack = Response { v: 1, status, head: sequence_head(b) }
         if (try send_frame(fd, std.json.encode(ack), std.sys.Clock.now() + budget)) is .Ok && !full {
             subs.push(move fd)
         } else { std.sys.Net.close_quiet(move fd) }

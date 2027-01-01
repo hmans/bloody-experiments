@@ -122,20 +122,28 @@ priv struct Ledger {
     published: Vec<u64> = [],
 }
 
-priv fn intact(b: Broker, log: Ledger) -> bool {
-    if b.r.history.len() != log.published.len() || b.records.len() != 2 * log.published.len() { return false }
+priv fn intact(b: Broker, log: Ledger) -> bool needs { std.sys.Fs, http.Client } {
+    if !b.r.history.is_empty() || !b.records.is_empty() { return false }
+    if slots(b.r) != log.published.len() || sequence_head(b) != 2 * log.published.len() { return false }
     let previous: u64 = 0
     let acknowledged: u64 = 0
+    let page: Vec<Record> = []
     for i in 0..log.published.len() {
         let id = log.published[i]
-        if id <= previous || b.r.history[i].len() != 2 { return false }
+        let .Ok((base,_,batch)) = try load_group(b.r.dir,i+1) else { return false }
+        let offset = (2*i)%64
+        if offset == 0 {
+            let .Ok(rows) = try cold_page(b.r.dir,2*i+1) else { return false }
+            page = rows
+        }
+        if id <= previous || base != 2*i || batch.len() != 2 || page.len()<offset+2 { return false }
         previous = id
         if acknowledged < log.ack.len() && id == log.ack[acknowledged] {
             acknowledged += 1
         } else if !log.unknown.contains(id) { return false }
         for j in 0..2 {
-            let item = b.records[2*i+j]
-            let write = b.r.history[i][j]
+            let item = page[offset+j]
+            let write = batch[j]
             if item.sequence != 2*i+j+1 || item.subject != "x" || item.payload != "$id.$j" ||
                 write.subject != "x" || write.payload != "$id.$j" { return false }
         }
@@ -302,5 +310,36 @@ test "S3 oracle rejects a valid catalog missing an acknowledged group" {
                 assert !intact(b, log)
             }
         }
+    }
+}
+
+test "S3 repair reads cold groups across rounds and supports failover" {
+    provide { MemoryS3, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, MemoryPeers } {
+        std.sim.Env.seed(1)
+        std.sys.Fs.create_dir("/cluster")?
+        provision_s3("/cluster", "1111,1112,1113", "http://sim", false)?
+        let s = Schedule { cut: 1113 }
+        open_voters(mut s)?
+        let log = Ledger {}
+        std.sim.Env.advance_ns(1000000000)
+        for id in 1..=35 {
+            assert turn(mut s,0,id)?
+            log.ack.push(id)
+            log.published.push(id)
+        }
+        assert slots(s.nodes[2].r)==0
+        s.cut = 0
+        std.sim.Env.advance_ns(1000000000)
+        let _ = turn(mut s,0,0)?
+        assert slots(s.nodes[2].r)==32
+        std.sim.Env.advance_ns(200000000)
+        let _ = turn(mut s,0,0)?
+        assert intact(s.nodes[2],log)
+        s.cut = 1111
+        std.sim.Env.advance_ns(1000000000)
+        assert turn(mut s,2,36)?
+        log.ack.push(36)
+        log.published.push(36)
+        assert intact(s.nodes[2],log)
     }
 }

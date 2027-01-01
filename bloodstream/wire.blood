@@ -13,6 +13,7 @@ pub struct Request {
     pub filter: str = "",
     pub expected: u64 = 0,
     pub cursor: Option<u64> = .None,
+    pub checksum: u32 = 0,
     pub forwarded: bool = false,
     pub group: str = "",
     pub ballot: u64 = 0,

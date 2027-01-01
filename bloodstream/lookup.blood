@@ -1,0 +1,131 @@
+namespace bloodstream
+
+// Disposable fixed-width slot directory. Rebuild under the writer lock.
+// Restored entries count records AFTER the slot, live entries store its
+// inclusive end. This permits one reverse traversal without buffering slots.
+priv struct Directory {
+    path: str = "",
+    bucket: str = "",
+    slots: u64 = 0,
+    count: u64 = 0,
+    restored: u64 = 0,
+    origin: u64 = 0,
+    checksum: u32 = 0,
+    overflow: bool = false,
+}
+
+priv fn slots(r: Replica) -> u64 {
+    if r.vote.epoch.is_empty() { return r.history.len() }
+    r.dir.slots
+}
+
+priv fn sequence_head(b: Broker) -> u64 {
+    if b.r.vote.epoch.is_empty() { return b.records.len() }
+    b.r.dir.count
+}
+
+priv fn write_entry(d: Directory, slot: u64, end: u64, checksum: u32)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(d.path,.ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let data = std.bytes.Bytes.new()
+    data.push_u64_le(slot)
+    data.push_u64_le(end)
+    data.push_u32_le(checksum)
+    let check = std.hash.crc32c(data.view_of())
+    data.push_u32_le(check)
+    if std.sys.Fs.write_at(fd,(slot-1)*24,data.view_of())? != 24 { fail wire_error() }
+}
+
+priv fn entry(d: Directory, slot: u64) -> (u64,u32)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if slot == 0 { return (0,0) }
+    let fd = std.sys.Fs.open(d.path,.ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let data = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(fd,(slot-1)*24,24,mut data)? != 24 { fail wire_error() }
+    let raw = data.view_of()
+    if std.bytes.load_u64_le(raw,0) != slot ||
+        std.hash.crc32c(raw[0..20]) != std.bytes.load_u32_le(raw,20) { fail wire_error() }
+    let end = std.bytes.load_u64_le(raw,8)
+    if slot <= d.restored { end = d.origin-end }
+    (end,std.bytes.load_u32_le(raw,16))
+}
+
+priv fn load_group(d: Directory, slot: u64) -> (u64,u32,Vec<Write>)
+    needs { std.sys.Fs, http.Client } fails { std.sys.IoError } {
+    let (base,prev) = entry(d,slot-1)?
+    let (end,check) = entry(d,slot)?
+    let result: Option<(Record,u32)> = try cold_slot(d.bucket,slot,check)
+    let .Some((record,link)) = result else { fail wire_error() }
+    let .Ok(batch) = try std.json.decode<Vec<Write>>(record.payload) else { fail wire_error() }
+    if link != prev || base+batch.len()!=end || batch.is_empty() { fail wire_error() }
+    (base,check,batch)
+}
+
+priv fn cold_page(d: Directory, start: u64) -> Vec<Record>
+    needs { std.sys.Fs, http.Client } fails { std.sys.IoError } {
+    let page: Vec<Record> = []
+    if start > d.count { return page }
+    let low: u64 = 1
+    let high = d.slots
+    while low < high {
+        let mid = low+(high-low)/2
+        let (end,_) = entry(d,mid)?
+        if end < start { low = mid+1 } else { high = mid }
+    }
+    let bytes: u64 = 0
+    while low <= d.slots && page.len()<64 && bytes<900000 {
+        let (base,_,batch) = load_group(d,low)?
+        for i in 0..batch.len() {
+            let seq = base+i+1
+            if seq < start { continue }
+            let item = Record { sequence: seq, subject: batch[i].subject.clone(), payload: batch[i].payload.clone() }
+            bytes += std.json.encode(item).len()+1
+            if bytes > 1000000 { return page }
+            page.push(item)
+            if page.len()==64 { return page }
+        }
+        low += 1
+    }
+    page
+}
+
+// Retain exact heads for a bounded set. Never infer absence or a wildcard
+// maximum from a partial map. A pending match still supersedes all of disk.
+priv fn cache_head(mut b: Broker, name: str, sequence: u64) {
+    if b.heads.len() < 4096 || b.heads.lookup(name) is .Some {
+        b.heads.insert(name.clone(),sequence)
+    } else { b.r.dir.overflow = true }
+}
+
+priv fn scan_head(d: Directory, filter: str) -> u64
+    needs { std.sys.Fs, http.Client } fails { std.sys.IoError } {
+    let slot = d.slots
+    while slot > 0 {
+        let (base,_,batch) = load_group(d,slot)?
+        let i = batch.len()
+        while i > 0 {
+            i -= 1
+            if matches(filter,batch[i].subject) { return base+i+1 }
+        }
+        slot -= 1
+    }
+    0
+}
+
+priv fn stage_client(mut pending: Group, b: Broker, req: Request, bytes: u64)
+    needs { std.sys.Fs, http.Client } {
+    let base = sequence_head(b)
+    if b.r.dir.overflow && req.filter.len() <= 256 && b.heads.lookup(req.filter) is .None &&
+        (try last_matching(pending.heads,req.filter)).ok() == .Some(0) {
+        let .Ok(actual) = try scan_head(b.r.dir,req.filter) else {
+            pending.bytes += bytes
+            pending.replies.push(Response { v: 1, status: "unavailable", head: base })
+            return
+        }
+        stage(mut pending,b.heads,base,req,bytes,.Some(actual))
+        return
+    }
+    stage(mut pending,b.heads,base,req,bytes)
+}
