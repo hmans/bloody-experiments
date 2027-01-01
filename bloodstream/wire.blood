@@ -14,6 +14,7 @@ pub struct Request {
     pub expected: u64 = 0,
     pub cursor: Option<u64> = .None,
     pub checksum: u32 = 0,
+    pub location: Option<SlotLocation> = .None,
     pub forwarded: bool = false,
     pub group: str = "",
     pub ballot: u64 = 0,

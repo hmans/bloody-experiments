@@ -9,11 +9,13 @@ priv struct Catalog {
     epoch: str,
     last: u64 = 0,
     checksum: u32 = 0,
+    packed: u64 = 0,
+    directory: u32 = 0,
 }
 
 priv fn cold_get(url: str, timeout: u64 = 100) -> http.ClientResponse needs { http.Client }
     fails { http.ClientError } {
-    let req = http.ClientRequest.get(url).with_timeout(.{ total_ms: timeout })
+    let req = http.ClientRequest.get(url).with_max_response_bytes(2097152).with_timeout(.{ total_ms: timeout })
     http.Client.execute(req)?.filter_status_ok()?
 }
 
@@ -24,7 +26,8 @@ priv fn catalog(bucket: str, group: str, timeout: u64 = 100) -> (Catalog,str) ne
     let env = std.json.decode_bytes<Envelope>(resp.bytes())?
     if crc(env.data) != env.checksum { fail Corrupt {} }
     let head = std.json.decode<Catalog>(env.data)?
-    if head.version != 2 || head.group != group || head.epoch.is_empty() || tag.is_empty() { fail Corrupt {} }
+    if (head.version != 2 && head.version != 3) || head.packed>head.last ||
+        (head.version==2 && head.packed!=0) || head.group != group || head.epoch.is_empty() || tag.is_empty() { fail Corrupt {} }
     (head,tag.clone())
 }
 
@@ -49,8 +52,12 @@ priv fn slot_url(bucket: str, slot: u64, checksum: u32) -> str {
 priv fn cold_slot(bucket: str, slot: u64, checksum: u32, timeout: u64 = 100) -> (Record,u32)
     needs { http.Client } fails { http.ClientError, Corrupt } {
     let resp = cold_get(slot_url(bucket,slot,checksum),timeout)?
-    if std.hash.crc32c(resp.bytes()) != checksum { fail Corrupt {} }
-    let .Ok(raw) = try std.compress.gzip.decompress(resp.bytes(),1048576) else { fail Corrupt {} }
+    decode_slot(resp.bytes(),slot,checksum)?
+}
+
+priv fn decode_slot(data: [u8], slot: u64, checksum: u32) -> (Record,u32) fails { Corrupt } {
+    if std.hash.crc32c(data) != checksum { fail Corrupt {} }
+    let .Ok(raw) = try std.compress.gzip.decompress(data,1048576) else { fail Corrupt {} }
     if raw.len() < 4 { fail Corrupt {} }
     let records = decode_frames(raw[4..raw.len()],slot)?
     if records.len()!=1 || records[0].subject!="r3.batch" { fail Corrupt {} }
@@ -95,7 +102,7 @@ priv fn cold_history(mut b: Broker, head: Catalog, vote: Vote) needs { std.sys.F
     let slot = head.last
     let checksum = head.checksum
     let index = !b.r.dir.path.is_empty()
-    while slot > 0 {
+    while slot > head.packed {
         let (record,previous) = cold_slot(b.stream.bucket,slot,checksum,2000)?
         let batch = std.json.decode<Vec<Write>>(record.payload)?
         if batch.is_empty() || record.payload.len()>900000 { fail Corrupt {} }
@@ -109,25 +116,28 @@ priv fn cold_history(mut b: Broker, head: Catalog, vote: Vote) needs { std.sys.F
         for i in 0..batch.len() {
             let item = batch[batch.len()-1-i]
             if (try validate(item.subject,false)) is .Err { fail Corrupt {} }
-            if index && b.heads.lookup(item.subject) is .None {
+            if index {
                 let seq = b.r.dir.count
-                cache_head(mut b,item.subject,seq)
+                subject_row(mut b.r.dir.subjects,item.subject,seq,true)?
             }
             b.r.dir.count += 1
         }
         checksum = previous
         slot -= 1
     }
-    if checksum != 0 { fail Corrupt {} }
+    read_directories(mut b.r.dir,b.stream.bucket,head,checksum)?
     b.r.dir.slots = head.last
     b.r.dir.restored = head.last
     b.r.dir.origin = b.r.dir.count
     b.r.dir.checksum = head.checksum
-    let heads: Map<str,u64> = Map.new()
-    for name in b.heads.keys_view() {
-        heads.insert(name.clone(),b.r.dir.count-(b.heads.lookup(name) ?? 0))
+    for i in 0..vote.suffix.len() {
+        let old = vote.suffix[i]
+        if old.sequence!=vote.base+i+1 { fail Corrupt {} }
+        if old.sequence>head.packed { continue }
+        if old.sequence==0 || old.subject!="r3.batch" { fail Corrupt {} }
+        let (_,_,batch) = load_group(b.r.dir,old.sequence)?
+        if std.json.encode(batch)!=old.payload { fail Corrupt {} }
     }
-    b.heads = heads
 }
 
 /// Offline only. Claim a fresh generation for all three empty disks at once.
@@ -149,8 +159,8 @@ pub fn provision_s3(root: str, group: str, bucket: str, restore: bool)
         let stream = Stream { root: root.clone(), bucket: bucket.clone(), state: Manifest { width: 1, segments: [], tail: [] } }
         let scratch = Broker { stream, records: [], heads: Map.new() }
         cold_history(mut scratch,old,Vote {})?
-        head.last = old.last
-        head.checksum = old.checksum
+        head = old
+        head.epoch = epoch.clone()
         tag = etag.clone()
     }
     put_catalog(bucket,head,tag)?

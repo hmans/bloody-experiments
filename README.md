@@ -68,8 +68,8 @@ Stop each process with Ctrl-C.
 ## Ownership and recovery
 
 Bloodstream locks the directory and owns one durable stream. The local modes
-cache history in memory. [S3-backed R3](docs/S3.md) keeps a bounded subject
-cache and fetches replay pages on demand. BloodyChat owns the typed
+cache history in memory. [S3-backed R3](docs/S3.md) indexes subjects on disk,
+packs groups offline and fetches replay pages on demand. BloodyChat owns the typed
 chat projection, embedded Svelte UI and WebSocket connections. It reads
 history in pages after it subscribes and before it opens its web listener.
 Each web instance drains subscription updates before commands and on the

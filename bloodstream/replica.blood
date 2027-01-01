@@ -82,6 +82,8 @@ priv fn restore_r3(move stream: Stream, addr: std.sys.SocketAddr, group: str) ->
         b.r.vote.epoch = vote.epoch.clone()
         b.r.dir = Directory { path: "${b.stream.root}/slots.idx", bucket: b.stream.bucket.clone() }
         std.sys.Fs.write_durable(b.r.dir.path,[],.Stable)?
+        b.r.dir.subjects.path = "${b.stream.root}/subjects.idx"
+        std.sys.Fs.write_durable(b.r.dir.subjects.path,[],.Stable)?
         cold_history(mut b,head,vote)?
         vote.suffix.clear()
         vote.base = head.last
@@ -131,17 +133,17 @@ priv fn restore_r3(move stream: Stream, addr: std.sys.SocketAddr, group: str) ->
 
 // A chosen value already has two stable accepts. Keep it in every subsequent
 // durable promise or accept until the stream has durably covered its slot.
-priv fn promote(mut b: Broker, batch: Vec<Write>, checksum: u32)
+priv fn promote(mut b: Broker, batch: Vec<Write>, checksum: u32, address: SlotLocation = SlotLocation {})
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let slot = slots(b.r) + 1
     if !b.r.vote.epoch.is_empty() {
-        write_entry(b.r.dir,slot,b.r.dir.count+batch.len(),checksum)?
+        write_entry(b.r.dir,slot,b.r.dir.count+batch.len(),checksum,address)?
         b.r.dir.slots = slot
         b.r.dir.checksum = checksum
         for item in batch {
             b.r.dir.count += 1
             let seq = b.r.dir.count
-            cache_head(mut b,item.subject,seq)
+            subject_row(mut b.r.dir.subjects,item.subject,seq,false)?
         }
         b.r.vote.base = slot
         b.r.vote.slot = 0
@@ -223,7 +225,7 @@ priv fn peer_request(mut b: Broker, req: Request) -> Response
     if req.op == "beat" { return peer_reply(b, "ok") }
     if req.batch.is_empty() || std.json.encode(req.batch).len() > 900000 { return peer_reply(b, "reject") }
     if req.op == "learn" {
-        promote(mut b, req.batch,req.checksum)?
+        promote(mut b, req.batch,req.checksum,req.location ?? SlotLocation {})?
         // A repairing peer may never have accepted this value.
         persist(b.stream.root, b.r.vote)?
     } else {
@@ -277,6 +279,10 @@ priv fn contact(mut r: Replica, index: u64, op: str, batch: Vec<Write>) -> Optio
             }
             let copy = Request { v: 1, group: peer_group(r), ballot: req.ballot,
                 op: "learn", start: next, checksum, batch: value }
+            if !r.vote.epoch.is_empty() {
+                let .Ok(loc) = try entry(r.dir,next) else { return .None }
+                if loc.pack!=0 { copy.location = .Some(loc) }
+            }
             let .Ok(done) = try Peers.rpc(addr, copy, 100000000) else { return .None }
             if done.status != "ok" || done.slot != next + 1 { return .None }
             next += 1

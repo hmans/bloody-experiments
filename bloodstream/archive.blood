@@ -58,7 +58,7 @@ priv fn range_read(url: str, offset: u64, length: u64) -> Vec<u8>
     let end = offset + length - 1
     let range = "bytes=$offset-$end"
     let .Ok(req) = try http.ClientRequest.get(url).with_header("Range", range) else { fail Corrupt {} }
-    let resp = http.Client.execute(req)?.filter_status_ok()?
+    let resp = http.Client.execute(req.with_max_response_bytes(length).with_timeout(.{ total_ms: 2000 }))?.filter_status_ok()?
     if resp.status != 206 { fail Corrupt {} }
     resp.bytes().to_vec()
 }
