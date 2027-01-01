@@ -46,7 +46,7 @@ priv fn stage(mut pending: Group, heads: Map<str, u64>, base: u64, req: Request,
 }
 
 priv fn choose_group(mut b: Broker, mut subs: Vec<std.os.Fd>, pending: Group) -> bool
-    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, http.Client } fails { std.sys.IoError } {
+    needs { Peers, std.sys.Net, std.sys.Fs, std.sys.Clock, http.Client } fails { std.sys.IoError } {
     if pending.writes.is_empty() { return true }
     if !propose(mut b, pending.writes)? { return false }
     sweep(mut subs, .Some(b.records.len()))
@@ -54,7 +54,7 @@ priv fn choose_group(mut b: Broker, mut subs: Vec<std.os.Fd>, pending: Group) ->
 }
 
 priv fn finish_group(mut b: Broker, mut subs: Vec<std.os.Fd>, mut clients: Vec<std.os.Fd>, mut pending: Group)
-    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, http.Client } fails { std.sys.IoError } {
+    needs { Peers, std.sys.Net, std.sys.Fs, std.sys.Clock, http.Client } fails { std.sys.IoError } {
     if clients.is_empty() { return }
     if choose_group(mut b, mut subs, pending)? {
         let deadline = std.sys.Clock.now() + 100000000

@@ -221,15 +221,30 @@ priv fn peer_request(mut b: Broker, req: Request) -> Response
     peer_reply(b, "ok")
 }
 
+// Keep election, repair and commit policy independent of peer transport.
+priv service Peers {
+    fn rpc(addr: std.sys.SocketAddr, req: Request, timeout: u64) -> Response fails { std.sys.IoError }
+    fn start(addr: std.sys.SocketAddr, body: str, until: u64) -> std.os.Fd fails { std.sys.IoError }
+}
+
+priv layer SocketPeers: Peers needs { std.sys.Net, std.sys.Clock } {
+    fn rpc(addr: std.sys.SocketAddr, req: Request, timeout: u64) -> Response fails { std.sys.IoError } {
+        exchange(addr, req, timeout)?
+    }
+    fn start(addr: std.sys.SocketAddr, body: str, until: u64) -> std.os.Fd fails { std.sys.IoError } {
+        begin_call(addr, body, until, 100000000)?
+    }
+}
+
 // A missing peer costs at most one short RPC on loopback. Repair a
 // bounded prefix each round, always at complete batch boundaries.
 priv fn contact(mut r: Replica, index: u64, op: str, batch: Vec<Write>) -> Option<Response>
-    needs { std.sys.Net, std.sys.Clock } {
+    needs { Peers, std.sys.Clock } {
     if std.sys.Clock.now() < r.retry[index] { return .None }
     let addr = r.members[index]
     let req = Request { v: 1, group: peer_group(r), ballot: r.vote.promised,
         op: op.clone(), start: r.history.len() + 1, batch: batch.clone() }
-    let .Ok(reply) = try exchange(addr, req, 100000000) else {
+    let .Ok(reply) = try Peers.rpc(addr, req, 100000000) else {
         r.retry[index] = std.sys.Clock.now() + 500000000
         return .None
     }
@@ -242,12 +257,12 @@ priv fn contact(mut r: Replica, index: u64, op: str, batch: Vec<Write>) -> Optio
         while next < req.start && next - reply.slot < 32 {
             let copy = Request { v: 1, group: peer_group(r), ballot: req.ballot,
                 op: "learn", start: next, batch: r.history[next - 1].clone() }
-            let .Ok(done) = try exchange(addr, copy, 100000000) else { return .None }
+            let .Ok(done) = try Peers.rpc(addr, copy, 100000000) else { return .None }
             if done.status != "ok" || done.slot != next + 1 { return .None }
             next += 1
         }
         if next < req.start { return .None }
-        return (try exchange(addr, req, 100000000)).ok()
+        return (try Peers.rpc(addr, req, 100000000)).ok()
     }
     .Some(reply.clone())
 }
@@ -257,7 +272,7 @@ priv struct Round { quorum: bool, value: Vec<Write> }
 // The local durable vote plus one peer forms a majority. A prepare
 // inherits the highest accepted ballot, even after an interrupted ack.
 priv fn round_trip(mut r: Replica, op: str, batch: Vec<Write>) -> Round
-    needs { std.sys.Net, std.sys.Clock } {
+    needs { Peers, std.sys.Clock } {
     let best = r.vote.accepted
     let value = r.vote.value.clone()
     let quorum = false
@@ -277,7 +292,7 @@ priv fn round_trip(mut r: Replica, op: str, batch: Vec<Write>) -> Round
 }
 
 priv fn propose(mut b: Broker, batch: Vec<Write>) -> bool
-    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, http.Client } fails { std.sys.IoError } {
+    needs { Peers, std.sys.Net, std.sys.Clock, std.sys.Fs, http.Client } fails { std.sys.IoError } {
     if !parallel_vote(mut b, batch)? {
         // The outcome is unknown. A new ballot must recover the slot.
         step_down(mut b.r)
@@ -298,7 +313,7 @@ priv fn propose(mut b: Broker, batch: Vec<Write>) -> bool
     true
 }
 
-priv fn tick(mut b: Broker) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, http.Client } fails { std.sys.IoError } {
+priv fn tick(mut b: Broker) needs { Peers, std.sys.Net, std.sys.Clock, std.sys.Fs, http.Client } fails { std.sys.IoError } {
     let now = std.sys.Clock.now()
     if now < b.r.deadline { return }
     if b.r.leader {
@@ -308,7 +323,7 @@ priv fn tick(mut b: Broker) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, http
         // its own clock advanced while another majority stayed healthy.
         for i in 0..3 {
             if i + 1 == b.r.vote.id { continue }
-            if (try probe(b.r.members[i])) is .Ok(other) && other.status == "leader" &&
+            if (try Peers.rpc(b.r.members[i], Request { v: 1, op: "status" }, 150000000)) is .Ok(other) && other.status == "leader" &&
                 other.ballot >= b.r.vote.promised && other.slot >= b.r.history.len() + 1 {
                 step_down(mut b.r)
                 return
@@ -331,10 +346,10 @@ priv fn tick(mut b: Broker) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, http
 
 // Keep both calls in flight while the local vote goes to stable storage.
 priv fn launch(mut r: Replica, i: u64, body: str) -> Option<std.os.Fd>
-    needs { std.sys.Net, std.sys.Clock } {
+    needs { Peers, std.sys.Clock } {
     let now = std.sys.Clock.now()
     if now < r.retry[i] { return .None }
-    let .Ok(fd) = try begin_call(r.members[i], body, now + 100000000, 100000000) else {
+    let .Ok(fd) = try Peers.start(r.members[i], body, now + 100000000) else {
         r.retry[i] = now + 500000000
         return .None
     }
@@ -373,7 +388,7 @@ priv fn voted(mut r: Replica, fd: Option<std.os.Fd>, mut a: Answer) -> bool need
 }
 
 priv fn parallel_vote(mut b: Broker, batch: Vec<Write>) -> bool
-    needs { std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    needs { Peers, std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     let body = std.json.encode(Request { v: 1, group: peer_group(b.r), ballot: b.r.vote.promised,
         op: "accept", start: b.r.history.len() + 1, batch: batch.clone() })
     let i = b.r.vote.id % 3
