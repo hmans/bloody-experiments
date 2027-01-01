@@ -180,10 +180,12 @@ priv fn complete_prefix(b: Broker, chosen: Vec<str>) -> bool {
 
 // Allow actual election deadlines and retries to expire. A recovered pair
 // must preserve every chosen group before appending a fresh marker.
-priv fn settle(mut s: Schedule, mut chosen: Vec<str>, marker: u64)
+priv fn settle(mut s: Schedule, mut chosen: Vec<str>, marker: u64, seed: u64 = 0)
     needs { Lab, Peers, std.sys.Net, std.sys.Clock, std.sys.Fs, http.Client }
     fails { std.sys.IoError, NotFound } {
     let before = chosen.len()
+    let start = std.sys.Clock.now()
+    let decision: u64 = 0
     let wrote = false
     // Seed 9712 needs more than 5 s as competing ballots catch up.
     for _ in 0..200 {
@@ -191,6 +193,7 @@ priv fn settle(mut s: Schedule, mut chosen: Vec<str>, marker: u64)
         for i in 0..3 {
             if s.nodes[i].r.members[i].port() == s.cut { continue }
             if turn(mut s, i, if wrote { 0 } else { marker })? {
+                decision = std.sys.Clock.now() - start
                 wrote = true
                 assert s.nodes[i].r.history.len() > before
             }
@@ -203,7 +206,13 @@ priv fn settle(mut s: Schedule, mut chosen: Vec<str>, marker: u64)
                     complete = false
                 }
             }
-            if complete { return }
+            if complete {
+                if marker >= 106 {
+                    let elapsed = std.sys.Clock.now() - start
+                    dbg("recovery_ns $seed $marker $decision $elapsed")
+                }
+                return
+            }
         }
     }
     assert false // no progress after healing
@@ -254,12 +263,12 @@ test "R3 simulation" (seed: u64) {
         }
         s.noisy = false
         s.cut = 0
-        settle(mut s, mut chosen, 106)?
+        settle(mut s, mut chosen, 106, seed)?
         power_loss(mut s)?
         s.cut = (1111 + seed % 3).to_u16()
-        settle(mut s, mut chosen, 107)?
+        settle(mut s, mut chosen, 107, seed)?
         s.cut = 0
-        settle(mut s, mut chosen, 108)?
+        settle(mut s, mut chosen, 108, seed)?
     }
 }
 
