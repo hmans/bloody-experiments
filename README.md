@@ -164,34 +164,11 @@ See [benchmarks](benchmarks/README.md) for historical results and drivers.
 
 ## Continuous integration
 
-[CI](.github/workflows/ci.yml) runs on pull requests and pushes to main
-on a macOS 26 arm64 runner. It uses read-only repository access and
-discards checkout credentials. Tests use loopback processes, temporary
-data and Moto for S3. They need no secrets or external accounts.
+[CI](.github/workflows/ci.yml) runs `blood check`, `blood lint` and
+`blood test` on pull requests and pushes to main. It installs Blood
+0.0.30 with `./setup.sh --blood-only` and caches locked Blood packages.
+The runner supplies a placeholder for the generated asset function so
+the workspace can be checked without building the UI.
 
-The job runs setup, builds once and runs the same integration tests as
-`./verify.sh`, including route overflow. This covers the UI build, Blood checks, lint, unit tests, all seven
-executables and the integration tests above. Performance benchmarks and
-optional prolonged outage tests are separate from CI.
-
-CI runs six groups in parallel on a single runner. Each gets ten ports
-starting at 21860, 21870, 21880, 21890, 21900 or 21910 and uses disposable data.
-The default local `./verify.sh` runs the groups serially on ten ports.
-CI caches the Blood toolchain and packages, Chromium, and npm and pip
-downloads. Exact cache keys include the workflow, setup and dependency files.
-Each run creates a fresh virtual environment and builds from source.
-
-CI pins the actions, Node.js and Python in the workflow. Setup pins Blood
-and uses the npm lockfile, including Playwright and its Chromium revision.
-To reproduce the CI Python dependency set on macOS arm64, use the workflow's
-Python version and a fresh virtual environment. Run from the repository root.
-
-```sh
-PIP_CONSTRAINT="$PWD/.github/ci-constraints.txt" ./setup.sh
-./build.sh
-ulimit -n 4096
-./tests/integration.sh --parallel
-```
-
-When updating Moto, regenerate the constraints with
-`.venv/bin/python -m pip freeze` after a clean setup on that runner platform.
+Run `./setup.sh` and `./verify.sh` locally for the actual embedded assets,
+executable builds, browser tests, mesh, failover and S3 recovery.
