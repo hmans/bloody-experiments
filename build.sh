@@ -3,7 +3,7 @@ set -eu
 cd -P "$(dirname "$0")"
 (cd bloodychat/ui && npm run build)
 export PATH="$PWD/.context/.blood/bin:$PATH"
-mkdir -p bin "$TMPDIR"
+mkdir -p bin
 blood --version | grep -F '0.0.30'
 blood check
 blood lint

@@ -161,3 +161,30 @@ python3 tests/overflow.py
 ```
 
 See [benchmarks](benchmarks/README.md) for historical results and drivers.
+
+## Continuous integration
+
+[CI](.github/workflows/ci.yml) runs on pull requests and pushes to main
+on a macOS 26 arm64 runner. It uses read-only repository access and
+discards checkout credentials. Tests use loopback processes, temporary
+data and Moto for S3. They need no secrets or external accounts.
+
+The job runs `./setup.sh`, `./verify.sh` and the separate route overflow
+test. This covers the UI build, Blood checks, lint, unit tests, all seven
+executables and the integration tests above. Performance benchmarks and
+optional prolonged outage tests are separate from CI.
+
+CI pins the actions, Node.js and Python in the workflow. Setup pins Blood
+and uses the npm lockfile, including Playwright and its Chromium revision.
+To reproduce the CI Python dependency set on macOS arm64, use the workflow's
+Python version and a fresh virtual environment. Run from the repository root.
+
+```sh
+PIP_CONSTRAINT="$PWD/.github/ci-constraints.txt" ./setup.sh
+ulimit -n 4096
+./verify.sh
+.venv/bin/python -B tests/overflow.py
+```
+
+When updating Moto, regenerate the constraints with
+`.venv/bin/python -m pip freeze` after a clean setup on that runner platform.
