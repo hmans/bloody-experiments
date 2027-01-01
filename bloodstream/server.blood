@@ -79,6 +79,12 @@ priv fn dispatch(mut b: Broker, req: Request) -> Response
 pub fn serve(root: str, addr: std.sys.SocketAddr, bucket: str, group: str = "")
     needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads, std.sys.Poll, std.sys.Process, http.Client }
     fails { std.sys.IoError, http.ClientError, InvalidSubject, Corrupt, std.json.Bad } {
+    provide { SocketPeers } { run_server(root, addr, bucket, group)? }
+}
+
+priv fn run_server(root: str, addr: std.sys.SocketAddr, bucket: str, group: str)
+    needs { Peers, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads, std.sys.Poll, std.sys.Process, http.Client }
+    fails { std.sys.IoError, http.ClientError, InvalidSubject, Corrupt, std.json.Bad } {
     let .Some(lock) = std.sys.Fs.try_lock_path("$root/writer.lock")? else { fail wire_error() }
     defer lock.release()
     let clustered = !group.is_empty()
@@ -195,7 +201,7 @@ priv fn sweep(mut subs: Vec<std.os.Fd>, head: Option<u64>) needs { std.sys.Net }
 }
 
 priv fn handle_client(mut links: Vec<Relay>,sink: std.sync.Sink<bloodflow.Incoming>,mut b: Broker, mut pubs: Vec<Publisher>, mut subs: Vec<std.os.Fd>, mut clients: Vec<std.os.Fd>, mut pending: Group, move fd: std.os.Fd)
-    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, http.Client }
+    needs { Peers, std.sys.Net, std.sys.Fs, std.sys.Clock, http.Client }
     fails { std.sys.IoError, Corrupt } {
     if (try std.sys.Net.set_nonblocking(fd, true)) is .Err {
         std.sys.Net.close_quiet(move fd)

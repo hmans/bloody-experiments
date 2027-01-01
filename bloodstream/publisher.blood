@@ -97,7 +97,7 @@ priv fn admit(mut p: Publisher, b: Broker, mut group: Group) -> Admission {
 }
 
 priv fn pump_publishers(mut pubs: Vec<Publisher>, mut cursor: u64, mut b: Broker, mut subs: Vec<std.os.Fd>) -> bool
-    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, http.Client } fails { std.sys.IoError } {
+    needs { Peers, std.sys.Net, std.sys.Fs, std.sys.Clock, http.Client } fails { std.sys.IoError } {
     let now = std.sys.Clock.now()
     let i: u64 = 0
     while i < pubs.len() {
