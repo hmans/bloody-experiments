@@ -67,6 +67,7 @@ priv fn read_directories(mut d: Directory, bucket: str, head: Catalog, tip: u32)
 priv struct Pack {
     bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
     entries: std.bytes.Bytes = std.bytes.Bytes.new(),
+    order: Vec<str> = [],
     names: Map<str,u64> = Map.new(),
     records: u64 = 0,
     budget: u64 = 0,
@@ -92,7 +93,7 @@ priv fn seal_pack(bucket: str, mut head: Catalog, p: Pack, previous: u32)
     data.push_u32_le(digest)
     data.push_u32_le(n.to_u32())
     data.push_bytes(p.entries.view_of())
-    for name in p.names.keys_view() {
+    for name in p.order {
         let seq = p.names.lookup(name) ?? fail Corrupt {}
         data.push_u32_le((p.records-seq).to_u32())
         data.push_u32_le(name.len().to_u32())
@@ -104,12 +105,42 @@ priv fn seal_pack(bucket: str, mut head: Catalog, p: Pack, previous: u32)
     head.version = 3
 }
 
+// Fixed input order also fixes the directory bytes across process restarts.
+priv fn add_member(mut p: Pack, resp: http.ClientResponse, slot: u64, check: u32, link: u32) -> bool
+    fails { Corrupt, std.json.Bad } {
+    let (record,previous) = decode_slot(resp.bytes(),slot,check)?
+    if previous!=link || record.payload.len()>900000 { fail Corrupt {} }
+    let batch = std.json.decode<Vec<Write>>(record.payload)?
+    if batch.is_empty() { fail Corrupt {} }
+    let budget: u64 = 0
+    for item in batch {
+        if item.subject.len()>256 || (try validate(item.subject,false)) is .Err { fail Corrupt {} }
+        budget += item.subject.len()+8
+    }
+    if p.entries.len()>0 && (p.entries.len()==12288 || p.bytes.len()+resp.bytes().len()>2097152 ||
+        p.budget+budget>1048576) {
+        return false
+    }
+    p.budget += budget
+    p.bytes.push_bytes(resp.bytes())
+    p.entries.push_u32_le(resp.bytes().len().to_u32())
+    p.entries.push_u32_le(batch.len().to_u32())
+    p.entries.push_u32_le(check)
+    for item in batch {
+        p.records += 1
+        if p.names.lookup(item.subject) is .None { p.order.push(item.subject.clone()) }
+        p.names.insert(item.subject.clone(),p.records)
+    }
+    true
+}
+
 // Offline maintenance. Walk the loose suffix backwards to spool addresses,
 // then stream it forwards into bounded packs. Never delete on uncertain CAS.
 pub fn pack_s3(root: str, group: str, bucket: str)
     needs { std.sys.Fs, http.Client } fails { std.sys.IoError, http.ClientError, Corrupt, std.json.Bad } {
     if !std.sys.Fs.list(root)?.is_empty() { fail Corrupt {} }
     let (head,tag) = catalog(bucket,group,2000)?
+    if head.cleaning { fail Corrupt {} }
     let base = head.packed
     if base==head.last { return }
     let scratch = Directory { path: "$root/addresses" }
@@ -129,29 +160,11 @@ pub fn pack_s3(root: str, group: str, bucket: str)
     for i in 1..=head.last-base {
         let check = entry(scratch,i)?.checksum
         let resp = cold_get(slot_url(bucket,base+i,check),2000)?
-        let (record,previous) = decode_slot(resp.bytes(),base+i,check)?
-        if previous!=link || record.payload.len()>900000 { fail Corrupt {} }
-        let batch = std.json.decode<Vec<Write>>(record.payload)?
-        if batch.is_empty() { fail Corrupt {} }
-        let budget: u64 = 0
-        for item in batch {
-            if item.subject.len()>256 || (try validate(item.subject,false)) is .Err { fail Corrupt {} }
-            budget += item.subject.len()+8
-        }
-        if p.entries.len()>0 && (p.entries.len()==12288 || p.bytes.len()+resp.bytes().len()>2097152 ||
-            p.budget+budget>1048576) {
+        if !add_member(mut p,resp,base+i,check,link)? {
             seal_pack(bucket,mut head,p,boundary)?
             p = Pack {}
             boundary = link
-        }
-        p.budget += budget
-        p.bytes.push_bytes(resp.bytes())
-        p.entries.push_u32_le(resp.bytes().len().to_u32())
-        p.entries.push_u32_le(batch.len().to_u32())
-        p.entries.push_u32_le(check)
-        for item in batch {
-            p.records += 1
-            p.names.insert(item.subject.clone(),p.records)
+            if !add_member(mut p,resp,base+i,check,link)? { fail Corrupt {} }
         }
         link = check
     }

@@ -11,6 +11,7 @@ priv struct Catalog {
     checksum: u32 = 0,
     packed: u64 = 0,
     directory: u32 = 0,
+    cleaning: bool = false,
 }
 
 priv fn cold_get(url: str, timeout: u64 = 100) -> http.ClientResponse needs { http.Client }
@@ -35,12 +36,20 @@ priv fn catalog(bucket: str, group: str, timeout: u64 = 100) -> (Catalog,str) ne
 // A stale leader can neither roll the head back nor cross a restore.
 priv fn put_catalog(bucket: str, head: Catalog, tag: str) needs { http.Client }
     fails { http.ClientError, Corrupt } {
+    if !swap_catalog(bucket,head,tag)? { fail Corrupt {} }
+}
+
+priv fn swap_catalog(bucket: str, head: Catalog, tag: str) -> bool needs { http.Client }
+    fails { http.ClientError, Corrupt } {
     let data = std.json.encode(head)
     let encoded = std.json.encode(Envelope { data: data.clone(), checksum: crc(data) })
     let key = if tag.is_empty() { "If-None-Match" } else { "If-Match" }
     let value = if tag.is_empty() { "*" } else { tag.clone() }
     let .Ok(req) = try http.ClientRequest.put("$bucket/r3-head.json").with_header(key,value) else { fail Corrupt {} }
-    let _ = http.Client.execute(req.with_bytes_body(std.bytes.of_str(encoded)).with_timeout(.{ total_ms: 100 }))?.filter_status_ok()?
+    let resp = http.Client.execute(req.with_bytes_body(std.bytes.of_str(encoded)).with_timeout(.{ total_ms: 100 }))?
+    if resp.status==412 { return false }
+    let _ = resp.filter_status_ok()?
+    true
 }
 
 priv fn slot_url(bucket: str, slot: u64, checksum: u32) -> str {
@@ -92,9 +101,20 @@ priv fn store_group(mut b: Broker, batch: Vec<Write>) -> bool needs { http.Clien
     let resp = http.Client.execute(req.with_bytes_body(data.clone()).with_timeout(.{ total_ms: 100 }))?
     if !resp.is_ok() && resp.status != 412 { return false }
     if cold_get(url)?.body != data { fail Corrupt {} }
-    put_catalog(bucket,head,tag)?
-    b.r.dir.checksum = head.checksum
-    true
+    // A compactor can win the ETag without advancing the stream.
+    for _ in 0..4 {
+        if swap_catalog(bucket,head,tag)? {
+            b.r.dir.checksum = head.checksum
+            return true
+        }
+        let (fresh,etag) = catalog(bucket,b.r.vote.group)?
+        if fresh.epoch!=head.epoch || fresh.last!=slot-1 || fresh.checksum!=b.r.dir.checksum { return false }
+        fresh.last = slot
+        fresh.checksum = head.checksum
+        head = fresh
+        tag = etag
+    }
+    false
 }
 
 priv fn cold_history(mut b: Broker, head: Catalog, vote: Vote) needs { std.sys.Fs, http.Client }
@@ -102,8 +122,12 @@ priv fn cold_history(mut b: Broker, head: Catalog, vote: Vote) needs { std.sys.F
     let slot = head.last
     let checksum = head.checksum
     let index = !b.r.dir.path.is_empty()
+    let window = Window {}
+    b.r.dir.bucket = b.stream.bucket.clone()
+    b.r.dir.group = head.group.clone()
+    b.r.dir.epoch = head.epoch.clone()
     while slot > head.packed {
-        let (record,previous) = cold_slot(b.stream.bucket,slot,checksum,2000)?
+        let (record,previous) = read_slot(b.r.dir,slot,SlotLocation { checksum },mut window,0,2000)?
         let batch = std.json.decode<Vec<Write>>(record.payload)?
         if batch.is_empty() || record.payload.len()>900000 { fail Corrupt {} }
         if index {

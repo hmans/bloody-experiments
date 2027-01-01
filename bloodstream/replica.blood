@@ -80,7 +80,7 @@ priv fn restore_r3(move stream: Stream, addr: std.sys.SocketAddr, group: str) ->
         let (head,_) = catalog(b.stream.bucket,group,2000)?
         if head.epoch != vote.epoch || vote.base + vote.suffix.len() > head.last { fail Corrupt {} }
         b.r.vote.epoch = vote.epoch.clone()
-        b.r.dir = Directory { path: "${b.stream.root}/slots.idx", bucket: b.stream.bucket.clone() }
+        b.r.dir = Directory { path: "${b.stream.root}/slots.idx" }
         std.sys.Fs.write_durable(b.r.dir.path,[],.Stable)?
         b.r.dir.subjects.path = "${b.stream.root}/subjects.idx"
         std.sys.Fs.write_durable(b.r.dir.subjects.path,[],.Stable)?
