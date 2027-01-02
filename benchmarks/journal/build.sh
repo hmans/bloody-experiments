@@ -13,7 +13,7 @@ for dir in bloodstream bloodflow; do
     mkdir -p "$src/$dir"
     cp "$dir"/*.blood "$src/$dir"
 done
-cp benchmarks/journal/journal.blood "$src/bloodstream/"
+cp benchmarks/journal/journal.blood benchmarks/journal/binary.blood "$src/bloodstream/"
 # Stop at generation boundaries instead of timing a replacement as an append.
 python3 - "$src/bloodstream/votes.blood" <<'PY'
 from pathlib import Path
@@ -28,12 +28,21 @@ writer = s[start:end].replace("fn persist(", "fn persist_once(")
 assert rotation in writer
 with p.with_name("journal.blood").open("a") as out:
     out.write("\n" + writer.replace(rotation, "        fail wire_error()"))
+# Guard hostile JSON arithmetic only in the staged benchmark.
+anchor = "if next.promised < vote.promised"
+slot = "v.slot = delta.through+1"
+assert s.count(anchor) == s.count(slot) == 1
+p.write_text(s.replace(anchor, "if next.base > std.u64.MAX-next.suffix.len() || next.promised < vote.promised")
+              .replace(slot, "if delta.through==std.u64.MAX { fail Corrupt {} }\n        " + slot))
 PY
 if [ "${1:-}" = --costs ]; then
     python3 benchmarks/journal/costs.py "$src"
     exit
 fi
 (cd "$src" && blood build bloodstream.main --release -o "$out/blood")
+# Keep the server and package tests on the original reader.
+cp "$src/bloodstream/votes.blood" "$src/guarded"
+cp bloodstream/votes.blood "$src/bloodstream/"
 if [ "${1:-}" = --test ]; then
     (cd "$src" && blood check && blood test)
 fi
@@ -44,6 +53,7 @@ if [ "${1:-}" = --test ] || [ "${1:-}" = --recovery ]; then
     (cd "$src" && blood build bloodstreamcli.server.main -o "$out/server")
 fi
 cd benchmarks/journal
+mise x odin@dev-2026-11a -- odin build odin -o:speed -microarch:native -out:"$out/odin"
 go build -o "$out/go" .
 cargo build --locked --release --target-dir "$out/target"
 cp "$out/target/release/journal" "$out/rust"
@@ -51,6 +61,7 @@ cc -dynamiclib -o "$out/probe.dylib" probe.c
 if [ "${1:-}" = --recovery ]; then
     cc -dynamiclib -o "$out/alloc.dylib" alloc.c
     sed -i "" 's/, "cli"//' "$src/workspace.blood"
+    cp "$src/guarded" "$src/bloodstream/votes.blood"
     python3 instrument.py "$src/bloodstream"
     (cd "$src" && blood build bloodstream.main --release -o "$out/blood-profile")
     for mode in default decode encode both; do

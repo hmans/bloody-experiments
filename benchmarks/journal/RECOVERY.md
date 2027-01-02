@@ -1,5 +1,8 @@
 # Where does warm R3 recovery spend its time?
 
+For the next experiment with Odin and binary suffixes, see
+[Binary voter journals](BINARY.md). The current build also needs mise for Odin.
+
 **Blood's padded lead over default Rust came mainly from writing the
 certified suffix. Its lead over default Go came mostly from decoding.**
 Both leads depend on the input and codec. These are warm single-voter

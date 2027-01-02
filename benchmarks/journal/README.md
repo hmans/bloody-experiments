@@ -1,5 +1,9 @@
 # A single R3 voter generation on macOS arm64
 
+See [the four-language experiment](BINARY.md) for Odin, the binary snapshot
+and transition codec, and side-by-side measurements against JSON. The current
+local build also needs mise and Odin dev-2026-11a.
+
 The durable append ranges overlap at every size. With one full device sync
 per batch, these runs do not establish an append winner. Blood had the
 highest median warm replay rate in all three cases. On the 6.37 MB file it

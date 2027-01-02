@@ -10,14 +10,26 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio }
         replace_vote(root,vote)?
         return
     }
+    if args[0]=="bin-init" {
+        let body = packed_vote(BinVote { id: 1, group: "1111,2222,3333", promised: 3 })
+        let frame = bin_frame("R3VB",0,body.view_of())
+        std.sys.Fs.write_durable("$root/r3.bin",frame.view_of(),.Stable)?
+        return
+    }
     let begin: u64 = 0
+    let witness: u64 = 0
     let times: Vec<u64> = []
-    if args[0] == "append" {
+    if args[0] == "append" || args[0]=="bin-append" {
         let batches = std.json.decode_bytes<Vec<Vec<Write>>>(std.sys.Fs.read("$root/input")?)?
         let b = Broker { stream: voter_stream(root), r: Replica { vote }, heads: Map.new(), records: [] }
         begin = std.sys.Clock.now()
         for i in 0..batches.len() {
             let start = std.sys.Clock.now()
+            if args[0]=="bin-append" {
+                append_bin(root,i,batches[i])?
+                times.push(std.sys.Clock.now()-start)
+                continue
+            }
             b.r.dir.slots = i
             b.r.vote.value = batches[i].clone()
             b.r.vote.tip += 1
@@ -29,9 +41,43 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio }
         begin = std.sys.Clock.now()
         for i in 0..runs {
             let start = std.sys.Clock.now()
+            if args[0]=="bin-verify" || args[0]=="bin-replay" || args[0]=="bin-measure" {
+                let raw = std.sys.Fs.read_regular_bounded_nofollow("$root/r3.bin",8388608)?
+                let (v,last) = replay_bin(raw.view_of())?
+                times.push(std.sys.Clock.now()-start)
+                if args[0]=="bin-measure" {
+                    witness += v.slot+v.accepted+last.to_u64()
+                    for j in 0..v.value.len() {
+                        let w = v.value[j]
+                        witness += (j+1)*(sample_bytes(w.subject)+sample_bytes(w.payload))
+                    }
+                    for j in 0..v.suffix.len() {
+                        let r = v.suffix[j]
+                        witness += (j+1)*(r.sequence+sample_bytes(r.payload))
+                    }
+                }
+                if args[0]=="bin-verify" {
+                    let body = packed_vote(v)
+                    std.sys.Fs.write_atomic("$root/state",body.view_of())?
+                    std.sys.Stdio.write_out("$last\n")?
+                    return
+                }
+                continue
+            }
             let data = std.sys.Fs.read_regular_bounded_nofollow("$root/r3.json",8388608)?
             let (state,tip) = read_votes(data.view_of())?
             times.push(std.sys.Clock.now()-start)
+            if args[0]=="measure" {
+                witness += state.slot+state.accepted+tip.to_u64()
+                for j in 0..state.value.len() {
+                    let w = state.value[j]
+                    witness += (j+1)*(sample_bytes(w.subject)+sample_bytes(w.payload))
+                }
+                for j in 0..state.suffix.len() {
+                    let r = state.suffix[j]
+                    witness += (j+1)*(r.sequence+sample_bytes(r.payload))
+                }
+            }
             if args[0] == "verify" {
                 std.sys.Stdio.write_out("${std.json.encode(state)}\n$tip\n")?
                 return
@@ -39,5 +85,12 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio }
         }
     }
     let elapsed = std.sys.Clock.now()-begin
+    if args[0]=="measure" || args[0]=="bin-measure" { std.sys.Stdio.write_out("$witness\n")? }
     std.sys.Stdio.write_out("$elapsed\n${std.json.encode(times)}\n")?
+}
+
+// Sample the middle byte and weight it by position after each latency sample.
+priv fn sample_bytes(b: [u8]) -> u64 {
+    if b.len()==0 { return 0 }
+    b.len()+b[b.len()/2].to_u64()
 }
