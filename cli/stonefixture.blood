@@ -1,0 +1,89 @@
+namespace bloodstreamcli.stonefixture
+
+@derive(Copy)
+priv struct Wrong {}
+
+// Local benchmark only. Build a new BST1 log from known unique seed
+// requests, using an independent encoder but no lookup or per-group sync.
+// Emit the second phase separately so the harness can reclaim zero pages.
+pub fn main() fails { std.sys.IoError, Wrong, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len()!=2 { fail Wrong {} }
+        let n = std.text.parse_u64(args[1])?
+        if n<1000 || n>10000000 { fail Wrong {} }
+        let path = "${args[0]}/bloodstone.log"
+        let heads: Vec<u64> = Vec.filled(65536,0)
+        let keys: Vec<u64> = Vec.filled(65536,0)
+        let offset: u64 = 0
+
+        for phase in 0..2 {
+            let fd = std.sys.Fs.open(if phase==0 { path } else { "${args[0]}/markers" },.CreateNew)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let count = if phase==0 { n } else { n/1000*6 }
+            let block = std.bytes.Bytes.new()
+            for j in 0..count {
+                let i = if phase==0 { j } else { n-1-j }
+                let id = "stream/$i"
+                let key = if phase==0 { "seed/$i" } else { "zero/$i" }
+                let h = bucket(id).to_u64()
+                let k = bucket(key).to_u64()
+                let payload: Vec<u8> = if phase==0 { Vec.filled(4000,(i%251).to_u8()) } else { Vec.filled(1000000,0) }
+                let bytes = encode(offset,phase*n+j+1,keys[k],key,id,phase,heads[h],payload)
+                heads[h] = offset+1
+                keys[k] = offset+1
+                if phase==0 {
+                    block.push_bytes(bytes.view_of())
+                    if block.len()>=1048576 || j+1==count {
+                        std.sys.Fs.write_all(fd,block.view_of())?
+                        block.clear()
+                    }
+                } else {
+                    // Only the final zero payload is a hole. Both CRCs cover
+                    // the same bytes as a fully materialized frame.
+                    let len = bytes.len()-1000000
+                    std.sys.Fs.write_all(fd,bytes.view_of()[0..len])?
+                }
+                offset += bytes.len()
+            }
+
+            std.sys.Fs.sync(fd,.Stable)?
+            if phase==0 { std.sys.Stdio.write_out("dense $offset\n")? }
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(args[0]))?
+        }
+        std.sys.Stdio.write_out("sparse $offset\n")?
+    }
+}
+
+priv fn bucket(name: str) -> u32 { std.hash.crc32c(std.bytes.of_str(name))%65536 }
+
+priv fn field(mut body: std.bytes.Bytes, value: str) {
+    body.push_u32_le(value.len().to_u32())
+    body.push_str(value)
+}
+
+priv fn encode(offset: u64, first: u64, prior: u64, key: str, id: str, revision: u64, link: u64, payload: Vec<u8>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(payload.len()+256)
+    b.push_str("BST1")
+    b.push_u64_le(offset)
+    b.push_u64_le(first)
+    b.resize(32,0)
+    b.push_u64_le(prior)
+    field(mut b,key)
+    b.push_u32_le(1)
+    field(mut b,id)
+    b.push_u64_le(revision)
+    b.push_u64_le(link)
+    b.push_u32_le(1)
+    field(mut b,id)
+    field(mut b,"Created")
+    b.push_u32_le(payload.len().to_u32())
+    b.push_bytes(payload)
+    let size = b.len()-32
+    let body = std.hash.crc32c(b.view_of()[32..b.len()])
+    b.put_u32_le(20,size.to_u32())
+    b.put_u32_le(24,body)
+    let header = std.hash.crc32c(b.view_of()[0..28])
+    b.put_u32_le(28,header)
+    b
+}

@@ -19,6 +19,9 @@ pub enum Error { Invalid, Limit, ReusedKey, Corrupt, Closed }
 
 pub linear struct Store {
     priv fd: std.os.Fd,
+    priv root: str,
+    priv last_frame: u64,
+    priv restored: u64,
     priv end: Cursor,
     priv heads: Index,
     priv keys: Index,
@@ -50,6 +53,7 @@ priv fn publish(mut db: Store, f: Frame) {
     let link = db.end.offset + 1
     remember(mut db.keys,f.request.key,link)
     for e in f.request.expected { remember(mut db.heads,e.id,link) }
+    db.last_frame = db.end.offset
     db.end = Cursor { offset: f.end, last: receipt(f).last }
 }
 
@@ -218,10 +222,11 @@ priv fn append(mut db: Store, q: Request) -> Receipt
     receipt(f)
 }
 
-priv fn recover(mut db: Store) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+priv fn recover(mut db: Store, repair: bool = true) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let size = std.sys.Fs.size(db.fd)?
     while db.end.offset<size {
         let .Some(f) = read_frame(db.fd,db.end.offset,size,db.end.last+1)? else {
+            if !repair { fail Error.Corrupt }
             std.sys.Fs.truncate(db.fd,db.end.offset)?
             break
         }
@@ -238,12 +243,30 @@ priv fn recover(mut db: Store) needs { std.sys.Fs } fails { Error, std.sys.IoErr
 
 /// The caller supplies an existing, durable directory.
 pub fn open(root: str) -> Store needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    open_store(root,false)?
+}
+
+/// Trust an immutable checkpointed prefix and validate the suffix.
+/// Use open instead to recheck all historical frames.
+pub fn open_fast(root: str) -> Store needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    open_store(root,true)?
+}
+
+priv fn open_store(root: str, fast: bool) -> Store needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     if root.is_empty() { fail Error.Invalid }
-    let fd = std.sys.Fs.open("$root/bloodstone.log",.ReadWriteCreateNoFollow)?
-    let db = Store { fd, end: start(), heads: index(), keys: index(), poisoned: false }
+    let cached = std.sys.Fs.exists("$root/bloodstone.idx")?
+    let fd = std.sys.Fs.open("$root/bloodstone.log",if cached { .ReadWriteNoFollow } else { .ReadWriteCreateNoFollow })?
+    let db = Store { fd, root: root.clone(), end: start(), last_frame: 0, restored: 0,
+        heads: Index { buckets: [], bits: [] }, keys: Index { buckets: [], bits: [] }, poisoned: false }
     errdefer close(move db)
     std.sys.Fs.lock(db.fd,.ExclusiveNonBlocking)?
-    if std.sys.Fs.stat_fd(db.fd)?.kind!=.File { fail Error.Invalid }
+    let stat = std.sys.Fs.stat_fd(db.fd)?
+    if stat.kind!=.File { fail Error.Invalid }
+    if !fast || !restore(mut db,stat)? {
+        let large = large_history(stat.len)
+        reset_index(mut db.heads,large)
+        reset_index(mut db.keys,large)
+    }
     recover(mut db)?
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
     move db

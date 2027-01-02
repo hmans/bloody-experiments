@@ -72,13 +72,20 @@ returns counts of requests, groups and stable syncs. Call `shutdown(move q)`
 if setup fails before starting the owner. The [release driver](../cli/stonehistory.blood)
 shows thread startup and cleanup.
 
-The queue holds 32 validated requests by default. `queue(capacity)` clamps
-the slot count to 1–64. A full queue blocks producers. FIFO order starts
-at admission. Blocked producers retain their requests and can wait longer
-than other producers. Bound worker count and request sizes in the caller.
-At maximum transaction size, 64 slots alone can hold roughly 64 MiB of
-encoded bodies, before allocation overhead, indexes and worker memory.
-The [RSS measurements](HISTORY.md) apply only to the tested workload.
+The default `queue(32,8388608)` limits admission to 32 slots and 8 MiB.
+Slot capacity is clamped to 1–64. Each reservation charges the exact BST1
+body plus its 32-byte header. An individual request larger than the budget
+returns `Rejected(.Limit)`. Other producers wait for bytes before sending.
+Processing or discarding the request releases its reservation, including
+on owner failure. Under byte pressure native tasks check cancellation at
+10 ms intervals. No polling delay applies when permits are available.
+
+FIFO order starts at channel admission. Waiting producers still own their
+buffers. Bound producer count and allocation sizes separately. The byte
+limit covers encoded size, excluding spare vector capacity, allocation
+overhead, thread stacks, pending replies and transient encoding buffers.
+Direct `commit_group` callers own their request vectors and bypass the queue.
+There is no process-wide RSS guarantee.
 
 The owner waits for the first request, then uses nonblocking receives.
 It stops at the supplied limit (1–64), an empty queue, or after crossing
@@ -120,18 +127,60 @@ is outside this guarantee.** Stop, repair the storage and recover from a
 known durable copy before resuming. Cached bytes can remain readable after
 a failed flush. A successful reopen and sync alone cannot certify them.
 
-Two dense tables each hold 65,536 bucket offsets. Separate 2 MiB Bloom
-filters skip definite misses on revision and key checks. Recovery rebuilds
-all 5 MiB from the journal. Possible matches always use the original chain.
-Full IDs and keys resolve collisions in backward chains on disk. Recovery and replay retain bounded
-frames, independent of total log size. The chronological helper additionally
-holds up to the caller's event limit. Long chains cost extra reads. Checking
-all prior keys during rebuild can take quadratic time in the worst case.
-There is no compaction, snapshot or format migration.
+Two dense tables each hold 65,536 bucket offsets. Two Bloom filters
+skip definite misses. Possible matches always use the original chain and
+full IDs or keys. Full recovery selects 2 MiB per filter below 2 GiB of
+journal data and 16 MiB at or above that threshold, for 5 or 33 MiB total index
+storage. Recovery and replay retain bounded frames. Long chains cost extra
+reads and worst-case rebuild time is quadratic. There is no compaction.
+
+## Checkpoints
+
+Use `checkpoint(mut db)` on the exclusive owner when it is idle, for
+example after `serve` returns. It syncs the journal, writes and stable-syncs
+`bloodstone.idx.next`, renames it over `bloodstone.idx` and syncs the
+directory. These names are reserved. Keep the directory path stable for
+the lifetime of the handle. Failure poisons the handle. An interrupted
+publication can leave an older checkpoint or an ignored temporary file.
+The journal format and commit acknowledgement rules are unchanged.
+
+Publication is explicit. No background task checkpoints the log. A store
+grown from empty promotes its small filters on the first checkpoint at
+or above 2 GiB. This one-time rebuild checks the entire log under the
+writer lock with tail repair disabled. Later checkpoints stream the
+current index in 64 KiB blocks. Schedule checkpoints to bound the number
+of new frames to scan at startup.
+
+- `open(root)` still validates **every frame** and rebuilds both indexes.
+  Call this and then checkpoint to replace a stale or damaged cache.
+- `open_fast(root)` opts into **trusting the immutable checkpointed
+  prefix**. `restored_position(db)` returns the last position restored from
+  cache, or zero after a full rebuild. Both opens take the exclusive lock.
+  Neither will create a missing journal beside an existing checkpoint.
+- Fast open checks the BSC1 layout, size, offset bounds, device and inode,
+  and a CRC32C over the header and both indexes. It checks change and
+  modification timestamps for a same-length journal. It validates the
+  first and last checkpointed BST1 frames, matches their XXH64 fingerprints
+  and checks the final frame's end and last position. Missing, foreign or
+  invalid cache data falls back to full recovery. Actual I/O errors, damaged
+  boundary frames and a valid matching checkpoint beyond EOF fail closed.
+- Fast recovery validates every suffix frame, including links, idempotency
+  and preconditions. Both paths can repair an incomplete final append and
+  sync before returning. Longer suffixes increase startup cost.
+
+**Integrity limit.** With a suffix, timestamps can change.
+Fast open cannot detect arbitrary changes to interior frames or distinguish
+all instances of inode reuse. These checks do not authenticate the log.
+Reading an old frame still checks its CRC, but an incorrect cached lookup
+could skip the affected frame. Use full open if immutability is uncertain.
+After replacing or restoring a log, discard both sidecar files while the
+store is stopped, then perform a full open before using checkpoints again.
+This does not replace the storage-error recovery procedure above.
 
 ## Verify and measure
 
-See [the 10 GB history and group commit results](HISTORY.md) for the
+See [the 100 GB checkpoint experiment](SCALE.md) and
+[the 10 GB history and group commit results](HISTORY.md) for the
 opt-in large run with 1, 8 and 64 writers.
 
 ```sh

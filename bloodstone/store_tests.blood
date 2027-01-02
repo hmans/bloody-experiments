@@ -214,8 +214,15 @@ test "stone group orders checks, retries and guarded transactions" {
     }
 }
 
+priv fn test_reservation(q: Queue, request: Request) -> Reservation {
+    let size = request_bytes(request)
+    let acquired = q.bytes.with { sem => sem.try_acquire(size) }
+    assert acquired
+    Reservation { permits: q.bytes.share(), size }
+}
+
 priv fn enqueue(q: Queue, reply: std.sync.Channel<Outcome>, n: u64) {
-    match move q.inbox.try_send(Pending { request: sample(n), reply: reply.sink() }) {
+    match move q.inbox.try_send(Pending { request: sample(n), reply: reply.sink(), reservation: test_reservation(q,sample(n)) }) {
         .Ok(_) => {}
         .Err(reason) => {
             match move reason {
@@ -348,7 +355,7 @@ test "stone queue caps admission and skips sync for retries" {
         defer std.sync.Channel.release(move replies)
         let q = queue(1)
         enqueue(q,replies,0)
-        match move q.inbox.try_send(Pending { request: sample(1), reply: replies.sink() }) {
+        match move q.inbox.try_send(Pending { request: sample(1), reply: replies.sink(), reservation: test_reservation(q,sample(1)) }) {
             .Ok(_) => assert false
             .Err(reason) => match move reason {
                 .Full { item } => abandon(move item)
@@ -362,41 +369,102 @@ test "stone queue caps admission and skips sync for retries" {
     }
 }
 
-test "stone owner failure wakes a producer at capacity" {
-    provide { std.sys.MemFs, std.sys.Threads.Live } {
-        std.sys.Fs.create_dir("/db")?
-        let db = open("/db")?
-        defer close(move db)
-        let q = queue(1)
-        let reply = std.sync.Channel.new<Outcome>(1)
-        defer std.sync.Channel.release(move reply)
-        enqueue(q,reply,0)
-        let started = std.sync.Shared.new(std.sync.Latch.new(1))
-        defer std.sync.Shared.release(move started)
-        let job = (client(q),started.share())
-        let thread = match move std.sys.Thread.spawn(move job, { move j =>
-            let (c,signal) = move j
-            defer std.sync.Shared.release(move signal)
-            defer release(move c)
-            let request = sample(1)
-            signal.with { latch => latch.count_down() }
-            let result: Option<Outcome> = try submit(c,move request)
-            result is .None
-        }) {
-            .Ok(t) => move t
-            .Err(e) => {
-                let std.sys.Thread.SpawnError { arg, error } = move e
-                let (c,signal) = move arg
-                std.sync.Shared.release(move signal)
-                release(move c)
-                shutdown(move q)
-                fail error
+test "stone owner failure wakes producers at slot and byte capacity" {
+    for mode in 0..3 {
+        provide { std.sys.MemFs, std.sys.Threads.Live } {
+            std.sys.Fs.create_dir("/db")?
+            let db = open("/db")?
+            defer close(move db)
+            let size = request_bytes(sample(0))
+            let limit = if mode==0 { size*2 } else { size }
+            let q = queue(if mode==0 { 1 } else { 2 },limit)
+            let permits = q.bytes.share()
+            defer std.sync.Shared.release(move permits)
+            let reply = std.sync.Channel.new<Outcome>(1)
+            defer std.sync.Channel.release(move reply)
+            enqueue(q,reply,0)
+            assert permits.with { bytes => bytes.available_permits() }==limit-size
+            let started = std.sync.Shared.new(std.sync.Latch.new(1))
+            defer std.sync.Shared.release(move started)
+            let job = (client(q),started.share())
+            let thread = match move std.sys.Thread.spawn(move job, { move j =>
+                let (c,signal) = move j
+                defer std.sync.Shared.release(move signal)
+                defer release(move c)
+                let request = sample(1)
+                signal.with { latch => latch.count_down() }
+                let result: Option<Outcome> = try submit(c,move request)
+                result is .None
+            }) {
+                .Ok(t) => move t
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg, error } = move e
+                    let (c,signal) = move arg
+                    std.sync.Shared.release(move signal)
+                    release(move c)
+                    shutdown(move q)
+                    fail error
+                }
+            }
+            started.with { latch => latch.wait() }
+            db.poisoned = mode!=2
+            let stats: Option<Stats> = try serve(mut db,move q,64) { => }
+            let failed = std.sys.Thread.join(move thread)
+            assert permits.with { bytes => bytes.available_permits() }==limit
+            if mode==2 {
+                assert !failed && stats is .Some(_) && reply.len()==1
+                assert revision(mut db,"a")?==4
+            } else {
+                assert failed && stats is .None && reply.is_closed() && reply.len()==0
             }
         }
-        started.with { latch => latch.wait() }
-        db.poisoned = true
-        let stats: Option<Stats> = try serve(mut db,move q,64) { => }
-        let failed = std.sys.Thread.join(move thread)
-        assert failed && stats is .None && reply.is_closed() && reply.len()==0
+    }
+}
+
+test "stone rejects requests larger than the queue byte budget" {
+    let q = queue(64,request_bytes(sample(0))-1)
+    defer shutdown(move q)
+    let c = client(q)
+    defer release(move c)
+    assert submit(c,sample(0))? is .Rejected(.Limit)
+    assert q.inbox.len()==0
+}
+
+test "stone byte charge matches largest BST1 frame" {
+    let q = sample(0)
+    let padding = 1048608-request_bytes(q)
+    q.events[1].payload = Vec.filled(padding,42)
+    assert request_bytes(q)==1048608
+    let frame = Frame { request: q.clone(), links: [0,0,0], first: 1, prior: 0, end: 0 }
+    assert encode(frame,0).len()==request_bytes(q)
+    q.events[1].payload.push(1)
+    assert request_bytes(q)==0
+}
+
+test "stone cancellation interrupts byte pressure before owner starts" {
+    provide { std.tasks.PoolTasks } {
+        let bytes = std.sync.Shared.new(std.sync.Semaphore.new(1))
+        defer std.sync.Shared.release(move bytes)
+        let held = reserve(bytes,1)?
+        let started = std.sync.Latch.new(1)
+        let done = std.sync.Latch.new(1)
+        scope {
+            let waiting = fork {
+                started.count_down()
+                let result = match move try reserve(bytes,1) {
+                    .Ok(permit) => { refund(move permit); false }
+                    .Err(_) => true
+                }
+                done.count_down()
+                result
+            }
+            started.wait()
+            let blocked = !done.wait_timeout(.{ ns: 25000000 })
+            std.tasks.scope_token().cancel()
+            let woke = done.wait_timeout(.{ ns: 1000000000 })
+            refund(move held)
+            let closed = std.tasks.Task.join_ok(move waiting)
+            assert blocked && woke && closed
+        }
     }
 }

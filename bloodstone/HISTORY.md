@@ -1,5 +1,6 @@
 # Bloodstone with a ten-gigabyte history
 
+These measurements predate [checkpoints and byte admission](SCALE.md).
 Run from the repository root after [setup](README.md#try-it).
 
 ```sh
@@ -131,6 +132,7 @@ state also varied between runs.
 | 20 ms | 1 | 34.8 | 930.222 | 17318.950 | 1024 / 1024 |
 | 20 ms | 64 | 1437.0 | 31.634 | 156.013 | 19 / 19 |
 
+At the time of this experiment, admission was limited by slot count only.
 The 32-slot run built the fixture in 97.95 s, recovered in 11.15 s and
 replayed the seed history with comparison in 7.74 s. Its writer peak was
 10.86 MiB. A slot bounds request count. With maximum-size requests, 64

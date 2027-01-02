@@ -1,20 +1,23 @@
 namespace bloodstone
 
-priv fn valid(q: Request) -> bool {
+priv fn valid(q: Request) -> bool { request_bytes(q)!=0 }
+
+// Exact encoded size including the 32-byte BST1 header, or zero if invalid.
+priv fn request_bytes(q: Request) -> u64 {
     if q.key.is_empty() || q.key.len()>256 || q.expected.len()>256 ||
-        q.events.is_empty() || q.events.len()>256 { return false }
+        q.events.is_empty() || q.events.len()>256 { return 0 }
     let size = 20+q.key.len()
     let seen: Map<str,bool> = Map.new()
     for e in q.expected {
-        if e.id.is_empty() || e.id.len()>256 || seen.contains(e.id) || e.revision>std.sys.MAX_FILE_LEN { return false }
+        if e.id.is_empty() || e.id.len()>256 || seen.contains(e.id) || e.revision>std.sys.MAX_FILE_LEN { return 0 }
         seen.insert(e.id.clone(),true)
         size += 20+e.id.len()
     }
     for e in q.events {
-        if !seen.contains(e.id) || e.kind.is_empty() || e.kind.len()>256 || e.payload.len()>1048576 { return false }
+        if !seen.contains(e.id) || e.kind.is_empty() || e.kind.len()>256 || e.payload.len()>1048576 { return 0 }
         size += 12+e.id.len()+e.kind.len()+e.payload.len()
     }
-    size<=1048576
+    if size<=1048576 { size+32 } else { 0 }
 }
 
 priv fn put(mut b: std.bytes.Bytes, value: str) {
