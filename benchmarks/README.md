@@ -4,6 +4,7 @@ The committed measurements came from earlier local runs. They include
 historical builds for context. The drivers run the current sources.
 Compare measurements on the same host under similar load.
 
+- [Blood, Go and Rust on the R3 voter journal](journal/README.md)
 - [Standalone Bloodflow](../bloodflow/RESULTS.md) and [combined server](joined/RESULTS.md)
 - [Group commits](group/RESULTS.md) and [persistent publishers](pipeline/RESULTS.md)
 - [Three-node mesh](mesh/RESULTS.md) and [routing optimizations](opt/RESULTS.md)

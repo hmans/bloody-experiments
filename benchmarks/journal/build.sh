@@ -1,0 +1,48 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../.."
+out="$PWD/.context/journal"
+export PATH="$PWD/.context/.blood/bin:$PATH"
+mkdir -p "$out"
+# Stage a fresh private workspace. Never leave stale package sources in a build.
+src=$(mktemp -d "$out/src.XXXXXXXX")
+trap 'rm -rf "$src"' EXIT
+cp workspace.blood package.lock "$src"
+sed -i "" 's/, "bloodychat", "cli"//' "$src/workspace.blood"
+for dir in bloodstream bloodflow; do
+    mkdir -p "$src/$dir"
+    cp "$dir"/*.blood "$src/$dir"
+done
+cp benchmarks/journal/journal.blood "$src/bloodstream/"
+# Stop at generation boundaries instead of timing a replacement as an append.
+python3 - "$src/bloodstream/votes.blood" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+s = p.read_text()
+rotation = "        rotate_votes(mut b)?\n        return"
+assert s.count(rotation) == 1
+start = s.index("priv fn persist(")
+end = s.index("priv fn advance_vote(", start)
+writer = s[start:end].replace("fn persist(", "fn persist_once(")
+assert rotation in writer
+with p.with_name("journal.blood").open("a") as out:
+    out.write("\n" + writer.replace(rotation, "        fail wire_error()"))
+PY
+if [ "${1:-}" = --costs ]; then
+    python3 benchmarks/journal/costs.py "$src"
+    exit
+fi
+(cd "$src" && blood build bloodstream.main --release -o "$out/blood")
+if [ "${1:-}" = --test ]; then
+    (cd "$src" && blood check && blood test)
+    mkdir "$src/cli"
+    cp cli/package.blood cli/server.blood "$src/cli"
+    sed -i "" 's/"bloodflow"/"bloodflow", "cli"/' "$src/workspace.blood"
+    (cd "$src" && blood build bloodstreamcli.server.main -o "$out/server")
+fi
+cd benchmarks/journal
+go build -o "$out/go" .
+cargo build --locked --release --target-dir "$out/target"
+cp "$out/target/release/journal" "$out/rust"
+cc -dynamiclib -o "$out/probe.dylib" probe.c

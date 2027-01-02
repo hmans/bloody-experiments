@@ -17,6 +17,9 @@ __attribute__((constructor)) static void setup(void) {
 int measured_sync(int fd, int cmd) {
     char kind = cmd == F_FULLFSYNC ? 'F' : 'B';
     if (write(trace, &kind, 1) != 1) _exit(70);
+#ifdef JOURNAL_PROBE
+    if (journal_probe(fd) < 0) return -1;
+#endif
     if (delay) usleep(delay);
     return fcntl(fd, cmd, 0);
 }
