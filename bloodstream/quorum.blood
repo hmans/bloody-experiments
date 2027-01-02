@@ -19,10 +19,7 @@ priv fn read_chosen(root: str, slot: u64) -> Vec<u8>
 priv fn save_chosen(d: Directory, slot: u64, batch: Vec<Write>) -> u32
     needs { std.sys.Fs } fails { std.sys.IoError } {
     if slot>d.archived+ring_size() { fail wire_error() }
-    let raw = std.bytes.Bytes.new()
-    raw.push_u32_le(d.checksum)
-    frame(mut raw,Record { sequence: slot, subject: "r3.batch", payload: std.json.encode(batch) })
-    let data = std.compress.gzip.compress(raw.view_of())
+    let data = encode_slot(slot,d.checksum,std.json.encode(batch))
     if data.len()>1048568 { fail wire_error() }
     let fd = std.sys.Fs.open("${d.ring}/chosen",.ReadWriteNoFollow)?
     defer std.sys.Fs.close_quiet(move fd)

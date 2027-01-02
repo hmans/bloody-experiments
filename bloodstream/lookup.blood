@@ -4,6 +4,10 @@ namespace bloodstream
 // Restored entries count records AFTER the slot, live entries store its
 // inclusive end. This permits one reverse traversal without buffering slots.
 priv struct Directory {
+    local: str = "",
+    tail: Pack = Pack {},
+    directory: u32 = 0,
+    boundary: u32 = 0,
     ring: str = "",
     archived: u64 = 0,
     group: str = "",
@@ -19,12 +23,11 @@ priv struct Directory {
 }
 
 priv fn slots(r: Replica) -> u64 {
-    if r.vote.epoch.is_empty() { return r.ends.len() }
     r.dir.slots
 }
 
 priv fn sequence_head(b: Broker) -> u64 {
-    if b.r.vote.epoch.is_empty() { return b.records.len() }
+    if b.r.members.is_empty() { return b.records.len() }
     b.r.dir.count
 }
 
@@ -102,6 +105,12 @@ priv fn read_slot(d: Directory, slot: u64, initial: SlotLocation, mut window: Wi
         if slot>d.archived { fail Corrupt {} }
     }
     let loc = initial
+    if loc.pack==0 && !d.local.is_empty() {
+        let start = loc.offset.to_u64()
+        let end = start+loc.length.to_u64()
+        if end>d.tail.bytes.len() { fail Corrupt {} }
+        return decode_slot(d.tail.bytes.view_range(start,end),slot,loc.checksum)?
+    }
     if loc.pack==0 {
         let loose: Option<(Record,u32)> = try cold_slot(d.bucket,slot,loc.checksum,timeout)
         if loose is .Some(value) { return value }
@@ -122,7 +131,13 @@ priv fn read_slot(d: Directory, slot: u64, initial: SlotLocation, mut window: Wi
             length += item.length.to_u64()
             seq = item.end
         }
-        window.data = range_read(pack_url(d.bucket,loc.pack,loc.digest),offset,length)?
+        window.data = if d.local.is_empty() {
+            range_read(pack_url(d.bucket,loc.pack,loc.digest),offset,length)?
+        } else {
+            let fd = std.sys.Fs.open("${d.local}/${loc.pack}-${loc.digest}.seg",.ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.read_exact_at(fd,offset,length)?
+        }
         if window.data.len()!=length { fail Corrupt {} }
         window.start = offset
         window.pack = loc.pack
@@ -185,7 +200,7 @@ priv fn stage_client(mut pending: Group, b: Broker, req: Request, bytes: u64)
         pending.replies.push(Response { v: 1, status: "backpressure", head: base })
         return
     }
-    if !b.r.vote.epoch.is_empty() && req.filter.len() <= 256 &&
+    if req.filter.len() <= 256 &&
         (try last_matching(pending.heads,req.filter)).ok() == .Some(0) {
         let .Ok(actual) = try disk_head(b.r.dir,req.filter) else {
             pending.bytes += bytes

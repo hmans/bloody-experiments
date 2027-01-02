@@ -76,7 +76,7 @@ priv layer MemoryPeers: Peers, Lab needs { std.sys.Fs, std.sys.Clock, std.sys.Ne
 
 priv fn reboot(i: u64, init: bool) -> Broker
     needs { std.sys.Fs, std.sys.Clock, http.Client }
-    fails { std.sys.IoError, http.ClientError, InvalidSubject, Corrupt, std.json.Bad } {
+    fails { std.sys.IoError, http.ClientError, Corrupt, std.json.Bad } {
     let root = "/node$i"
     let addr = std.sys.SocketAddr.localhost((1111 + i).to_u16())
     let group = "1111,1112,1113"
@@ -84,7 +84,7 @@ priv fn reboot(i: u64, init: bool) -> Broker
         std.sys.Fs.create_dir(root)?
         init_r3(root, addr, group)?
     }
-    let b = restore_r3(recover_files(root, "")?, addr, group)?
+    let b = restore_r3(voter_stream(root), addr, group)?
     step_down(mut b.r)
     b
 }
@@ -110,13 +110,8 @@ priv fn turn(mut s: Schedule, i: u64, id: u64) -> bool
         ack = choose_group(mut b, mut subs, pending)?
         if ack {
             assert sequence_head(b) == pending.replies[1].head
-            if b.r.vote.epoch.is_empty() {
-                assert b.records[b.records.len() - 2].payload == "$id.0"
-                assert b.records[b.records.len() - 1].payload == "$id.1"
-            } else {
-                let page = cold_page(b.r.dir,sequence_head(b)-1)?
-                assert page.len()==2 && page[0].payload=="$id.0" && page[1].payload=="$id.1"
-            }
+            let page = cold_page(b.r.dir,sequence_head(b)-1)?
+            assert page.len()==2 && page[0].payload=="$id.0" && page[1].payload=="$id.1"
         }
         checkpoint(mut b)?
     }
@@ -139,21 +134,18 @@ priv fn remember(mut chosen: Vec<str>, slot: u64, batch: Vec<Write>) {
     assert slot < chosen.len() && chosen[slot] == parts[0]
 }
 
-priv fn inspect_nodes(s: Schedule, mut chosen: Vec<str>) {
+priv fn inspect_nodes(s: Schedule, mut chosen: Vec<str>) needs { std.sys.Fs, http.Client } fails { std.sys.IoError } {
     for b in s.nodes {
-        assert b.records.len() == 2 * b.r.ends.len()
-        for k in 0..b.r.ends.len() {
-            let group = repair_batch(b.r,b.records,k+1)
-            remember(mut chosen, k, group)
-            for j in 0..2 {
-                let item = b.records[2 * k + j]
-                assert item.sequence == 2 * k + j + 1 && item.subject == "x" && item.payload == group[j].payload
-            }
+        assert b.records.is_empty() && b.heads.is_empty() && sequence_head(b)==2*slots(b.r)
+        for k in 0..slots(b.r) {
+            let (base,_,group) = load_group(b.r.dir,k+1)?
+            assert base==2*k
+            remember(mut chosen,k,group)
         }
         let v = b.r.vote
         assert v.accepted <= v.promised
         if v.accepted == 0 { continue }
-        assert v.slot == b.r.ends.len() + 1
+        assert v.slot == slots(b.r) + 1
         for other in s.nodes {
             let w = other.r.vote
             if w.id != v.id && w.accepted == v.accepted && w.slot == v.slot {
@@ -165,7 +157,7 @@ priv fn inspect_nodes(s: Schedule, mut chosen: Vec<str>) {
 }
 
 priv fn power_loss(mut s: Schedule) needs { std.sim.Disk, std.sim.TapeCtrl, std.sys.Fs, std.sys.Clock, http.Client }
-    fails { std.sys.IoError, http.ClientError, InvalidSubject, Corrupt, std.json.Bad } {
+    fails { std.sys.IoError, http.ClientError, Corrupt, std.json.Bad } {
     s.nodes.clear()
     s.late.clear()
     std.sim.Env.disk_crash()
@@ -174,10 +166,11 @@ priv fn power_loss(mut s: Schedule) needs { std.sim.Disk, std.sim.TapeCtrl, std.
 
 // A lagging prefix is legal during faults. After repair every participating
 // voter must contain the entire independently remembered sequence.
-priv fn complete_prefix(b: Broker, chosen: Vec<str>) -> bool {
-    if b.r.ends.len() != chosen.len() || b.records.len() != 2 * chosen.len() { return false }
+priv fn complete_prefix(b: Broker, chosen: Vec<str>) -> bool needs { std.sys.Fs, http.Client } {
+    if slots(b.r)!=chosen.len() || sequence_head(b)!=2*chosen.len() { return false }
     for i in 0..chosen.len() {
-        if b.records[2 * i].payload != "${chosen[i]}.0" || b.records[2 * i + 1].payload != "${chosen[i]}.1" {
+        let .Ok((_,_,batch)) = try load_group(b.r.dir,i+1) else { return false }
+        if batch.len()!=2 || batch[0].payload!="${chosen[i]}.0" || batch[1].payload!="${chosen[i]}.1" {
             return false
         }
     }
@@ -200,9 +193,9 @@ priv fn settle(mut s: Schedule, mut chosen: Vec<str>, marker: u64, seed: u64 = 0
             if turn(mut s, i, if wrote { 0 } else { marker })? {
                 decision = std.sys.Clock.now() - start
                 wrote = true
-                assert s.nodes[i].r.ends.len() > before
+                assert s.nodes[i].r.dir.slots > before
             }
-            inspect_nodes(s, mut chosen)
+            inspect_nodes(s, mut chosen)?
         }
         if wrote {
             let complete = true
@@ -231,17 +224,17 @@ test "R3 simulation" (seed: u64) {
         for i in 0..3 { s.nodes.push(reboot(i, true)?) }
         std.sim.Env.advance_ns(600000000)
         assert turn(mut s, 0, 1)?
-        inspect_nodes(s, mut chosen)
+        inspect_nodes(s, mut chosen)?
         s.cut = 1111
         assert !turn(mut s, 0, 2)?
-        inspect_nodes(s, mut chosen)
+        inspect_nodes(s, mut chosen)?
         settle(mut s, mut chosen, 3)?
         s.cut = 0
         s.lose_replies = true
         for i in 0..3 {
             if s.nodes[i].r.leader { assert !turn(mut s, i, 4)? }
         }
-        inspect_nodes(s, mut chosen)
+        inspect_nodes(s, mut chosen)?
         assert chosen[chosen.len() - 1] == "4"
         power_loss(mut s)?
         s.lose_replies = false
@@ -264,7 +257,7 @@ test "R3 simulation" (seed: u64) {
             } else {
                 let _ = turn(mut s, i, n + 6)?
             }
-            inspect_nodes(s, mut chosen)
+            inspect_nodes(s, mut chosen)?
         }
         s.noisy = false
         s.cut = 0
@@ -301,12 +294,12 @@ test "R3 healthy pair recovers while an advanced follower answers only status" {
         for i in 0..3 { s.nodes.push(reboot(i, true)?) }
         std.sim.Env.advance_ns(900000000)
         assert turn(mut s, 2, 1)?
-        inspect_nodes(s, mut chosen)
+        inspect_nodes(s, mut chosen)?
         // Only the former leader learned the group. The pair must recover
         // it from stable accepts without waiting for that follower to run.
         step_down(mut s.nodes[2].r)
-        assert s.nodes[2].r.ends.len() == 1
-        assert s.nodes[0].r.ends.is_empty() && s.nodes[1].r.ends.is_empty()
+        assert s.nodes[2].r.dir.slots == 1
+        assert s.nodes[0].r.dir.slots==0 && s.nodes[1].r.dir.slots==0
         s.cut = 1113
         s.status_only = true
         settle(mut s, mut chosen, 2)?
@@ -323,15 +316,15 @@ test "R3 checkpoint overlap and multi-round repair" {
         std.sim.Env.advance_ns(600000000)
         for id in 1..=64 {
             assert turn(mut s, 0, id)?
-            inspect_nodes(s, mut chosen)
+            inspect_nodes(s, mut chosen)?
         }
-        // The WAL/segment now covers a suffix still in the last vote frame.
+        // The pack now covers a suffix still in the last vote frame.
         assert s.nodes[0].r.vote.base == 64
         assert s.nodes[1].r.vote.slot == 64
-        assert s.nodes[2].records.is_empty()
+        assert sequence_head(s.nodes[2])==0
         power_loss(mut s)?
-        inspect_nodes(s, mut chosen)
-        assert s.nodes[0].records.len() == 128
+        inspect_nodes(s, mut chosen)?
+        assert sequence_head(s.nodes[0]) == 128
         // Recover using only the follower with a pending accept and the
         // empty voter. Repair is limited to 32 slots per contact.
         s.cut = 1111
@@ -345,30 +338,51 @@ test "R3 checkpoint overlap and multi-round repair" {
 test "R3 interrupted promise preserves the last stable accept" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, http.Client.Stub(.empty()), MemoryPeers } {
         std.sim.Env.seed(193)
-        let s = Schedule { cut: 1113 }
-        let chosen: Vec<str> = []
-        for i in 0..3 { s.nodes.push(reboot(i, true)?) }
-        std.sim.Env.advance_ns(600000000)
-        assert turn(mut s, 0, 1)?
-        inspect_nodes(s, mut chosen)
-        let promise = Request { v: 1, op: "prepare", group: "1111,1112,1113", ballot: 8 }
-        // Interrupt the real journal append after writing, before sync.
-        let _ = std.sim.Disk.run(.Cut { at: 1, before: false })?
-        assert (try peer_request(mut s.nodes[1], promise)) is .Err
-        assert std.sim.Disk.run(.CutState)? is .Cut { hit: true, .. }
-        let _ = std.sim.Disk.run(.CutCrash { seed: 193 })?
-        for i in 0..3 { s.nodes[i] = reboot(i, false)? }
-        assert s.nodes[1].r.vote.accepted == 3
-        s.cut = 1111
-        settle(mut s, mut chosen, 2)?
-        assert chosen.len() == 2
-
-        // Positive control. Remove a whole acknowledged group, including
-        // both records, only from this disposable in-memory replica.
-        assert complete_prefix(s.nodes[1], chosen)
-        let _ = s.nodes[1].r.ends.pop()?
-        let _ = s.nodes[1].records.pop()?
-        let _ = s.nodes[1].records.pop()?
-        assert !complete_prefix(s.nodes[1], chosen)
+        interrupted_promise(194)?
     }
+}
+
+test "R3 refuses a zero-filled final frame after a cut" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, http.Client.Stub(.empty()), MemoryPeers } {
+        std.sim.Env.seed(193)
+        interrupted_promise(193)?
+    }
+}
+
+priv fn interrupted_promise(seed: u64)
+    needs { Lab, Peers, std.sim.Disk, std.sim.NetCtrl, std.sim.ClockCtrl, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Net }
+    fails { std.sys.IoError, http.ClientError, Corrupt, std.json.Bad, NotFound } {
+    let s = Schedule { cut: 1113 }
+    let chosen: Vec<str> = []
+    for i in 0..3 { s.nodes.push(reboot(i, true)?) }
+    std.sim.Env.advance_ns(600000000)
+    assert turn(mut s, 0, 1)?
+    inspect_nodes(s, mut chosen)?
+    let promise = Request { v: 1, op: "prepare", group: "1111,1112,1113", ballot: 8 }
+    // Interrupt the real journal append after writing, before sync.
+    let _ = std.sim.Disk.run(.Cut { at: 1, before: false })?
+    assert (try peer_request(mut s.nodes[1], promise)) is .Err
+    assert std.sim.Disk.run(.CutState)? is .Cut { hit: true, .. }
+    let _ = std.sim.Disk.run(.CutCrash { seed })?
+    if seed==193 {
+        let bytes = std.sys.Fs.read("/node1/r3.json")?
+        let size = journal_frame("R3D3",std.json.encode(VoteDelta { promised: 8, through: 0, tip: 0 }),0).len()
+        for i in bytes.len()-size..bytes.len() { assert bytes[i]==0 }
+        let (prior,_) = read_votes(bytes[0..bytes.len()-size])?
+        assert prior.accepted==3
+        let restored: Option<Broker> = try reboot(1,false)
+        assert restored.is_none()
+        return
+    }
+    for i in 0..3 { s.nodes[i] = reboot(i, false)? }
+    assert s.nodes[1].r.vote.accepted == 3
+    s.cut = 1111
+    settle(mut s, mut chosen, 2)?
+    assert chosen.len() == 2
+    // Positive control. Remove a whole acknowledged group, including
+    // both records, only from this disposable in-memory replica.
+    assert complete_prefix(s.nodes[1], chosen)
+    s.nodes[1].r.dir.slots -= 1
+    s.nodes[1].r.dir.count -= 2
+    assert !complete_prefix(s.nodes[1], chosen)
 }
