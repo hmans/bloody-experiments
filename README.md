@@ -1,9 +1,10 @@
-# Bloodflow, Bloodstream and BloodyChat
+# Bloodflow, Bloodstream, Bloodstone and BloodyChat
 
 - [Bloodflow](docs/BLOODFLOW.md) routes live messages to interested subscribers.
   Run it [standalone](bloodflow/README.md) or on the Bloodstream port.
 - [Bloodstream](bloodstream/README.md) stores and replays durable events.
   The combined server is `bin/bloodstream-server`.
+- [Bloodstone](bloodstone/README.md) is an embedded single-node event store with atomic transactions.
 - [BloodyChat](bloodychat/README.md) uses Bloodstream for chat history and
   Bloodflow for presence and typing. Run `bin/bloodychat` for the network app.
 

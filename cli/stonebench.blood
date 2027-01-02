@@ -1,0 +1,93 @@
+namespace bloodstreamcli.stonebench
+
+@derive(Copy)
+priv struct Wrong {}
+
+priv fn request(i: u64, width: u64) -> bloodstone.Request {
+    let q = bloodstone.Request { key: "tx/$i", expected: [], events: [] }
+    for j in 0..width {
+        let id = "stream/${i/16}/$j"
+        q.expected.push(bloodstone.Expect { id: id.clone(), revision: i%16 })
+        q.events.push(bloodstone.Event { id, kind: "Posted", payload: b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" })
+    }
+    q
+}
+
+priv fn report(label: str, samples: Vec<u64>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$label ${std.json.encode(samples)}\n")?
+}
+
+pub fn main() fails { std.sys.IoError, bloodstone.Error, bloodstone.Conflict, Wrong, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len()!=4 { fail Wrong {} }
+        let n = std.text.parse_u64(args[2])?
+        let width = std.text.parse_u64(args[3])?
+        if n<16 || n%16!=0 || width<1 || width>2 { fail Wrong {} }
+        let samples: Vec<u64> = []
+        let before = std.sys.Clock.now()
+        let db = bloodstone.open(args[0])?
+        defer bloodstone.close(move db)
+        let elapsed = std.sys.Clock.now()-before
+        if args[1]=="write" {
+            if bloodstone.replay(mut db,bloodstone.start())? is .Some(_) { fail Wrong {} }
+            for i in 0..n {
+                let q = request(i,width)
+                let t = std.sys.Clock.now()
+                let result = bloodstone.commit(mut db,q)?
+                samples.push(std.sys.Clock.now()-t)
+                if result.first!=i*width+1 || result.last!=(i+1)*width { fail Wrong {} }
+            }
+            report("write",samples)?
+            return
+        }
+        report("reopen",[elapsed])?
+        if args[1]=="open" {
+            if bloodstone.revision(mut db,"stream/${n/16-1}/0")?!=16 { fail Wrong {} }
+            return
+        }
+        for i in 0..n {
+            let q = request(i,width)
+            q.key = "stale/$i"
+            // Force the stale revision to be the final expectation.
+            if width==2 { q.expected[0].revision = 16 }
+            let t = std.sys.Clock.now()
+            let rejected = false
+            let _ = bloodstone.commit(mut db,q) catch {
+                bloodstone.Conflict => { rejected = true; bloodstone.Receipt { first: 0, last: 0 } },
+                _ => ?
+            }
+            samples.push(std.sys.Clock.now()-t)
+            if !rejected { fail Wrong {} }
+        }
+        report("conflict",samples)?
+        samples.clear()
+        for i in 0..n {
+            let id = "stream/${i%(n/16)}/0"
+            let t = std.sys.Clock.now()
+            let rows = bloodstone.load_all(mut db,id,16)?
+            samples.push(std.sys.Clock.now()-t)
+            if rows.len()!=16 { fail Wrong {} }
+            for j in 0..16 {
+                if rows[j].event.id!=id || rows[j].revision!=j+1 || rows[j].position!=(i%(n/16)*16+j)*width+1 { fail Wrong {} }
+            }
+        }
+        report("load16",samples)?
+        samples.clear()
+        let cursor = bloodstone.start()
+        for i in 0..n {
+            let t = std.sys.Clock.now()
+            let .Some(batch) = bloodstone.replay(mut db,cursor)? else { fail Wrong {} }
+            samples.push(std.sys.Clock.now()-t)
+            cursor = batch.next
+            let q = request(i,width)
+            if batch.key!=q.key || batch.records.len()!=width { fail Wrong {} }
+            for j in 0..width {
+                let r = batch.records[j]
+                if r.position!=i*width+j+1 || r.revision!=i%16+1 || r.event!=q.events[j] { fail Wrong {} }
+            }
+        }
+        if bloodstone.replay(mut db,cursor)? is .Some(_) { fail Wrong {} }
+        report("replay",samples)?
+    }
+}
