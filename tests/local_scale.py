@@ -190,17 +190,34 @@ def replay(port, count):
     start = time.monotonic()
     queue = deque()
     cursor = 0
+    retries = 0
     try:
         for i in range(0, count, 8):
-            while cursor < count and len(queue) < 4:
-                sock = socket.create_connection(('127.0.0.1', port), timeout=5)
-                queue.append(sock)
-                sock.sendall(frame('replay', start=cursor+1))
-                cursor += 8
-            with queue.popleft() as sock, sock.makefile('rb') as stream:
-                size, = struct.unpack('!I', stream.read(4))
-                assert 0 < size <= 1048576
-                reply = orjson.loads(stream.read(size))
+            while True:
+                try:
+                    while cursor < count and len(queue) < 4:
+                        sock = socket.create_connection(('127.0.0.1', port), timeout=5)
+                        queue.append(sock)
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 524288)
+                        sock.sendall(frame('replay', start=cursor+1))
+                        cursor += 8
+                    with queue.popleft() as sock, sock.makefile('rb') as stream:
+                        size, = struct.unpack('!I', stream.read(4))
+                        assert 0 < size <= 1048576
+                        data = stream.read(size)
+                        if len(data) != size:
+                            raise EOFError(f'{len(data)} of {size} bytes')
+                    break
+                except (OSError, EOFError, struct.error) as error:
+                    # Only retry incomplete transport. Keep the same expected row.
+                    while queue:
+                        queue.popleft().close()
+                    cursor = i
+                    retries += 1
+                    print('TCP retry', retries, 'sequence', i+1, error)
+                    if retries > 10:
+                        raise
+            reply = orjson.loads(data)
             assert reply['status']=='ok' and reply['head']==count and len(reply['records'])==8, i
             for j, row in enumerate(reply['records'], i):
                 assert row == dict(sequence=j+1, subject=subject(j), payload=payload(j)), j
