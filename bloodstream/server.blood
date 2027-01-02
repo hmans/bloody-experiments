@@ -2,6 +2,7 @@ namespace bloodstream
 
 // The server understands subjects and sequences. Payloads belong to its clients.
 priv struct Broker {
+    packing: Option<Packing> = .None,
     stream: Stream,
     r: Replica = Replica {},
     records: Vec<Record>,
@@ -85,20 +86,24 @@ priv fn dispatch(mut b: Broker, req: Request) -> Response
 pub fn serve(root: str, addr: std.sys.SocketAddr, bucket: str, group: str = "", compacting: bool = false)
     needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads, std.sys.Poll, std.sys.Process, http.Client, std.tasks.Tasks }
     fails { std.sys.IoError, http.ClientError, InvalidSubject, Corrupt, std.json.Bad } {
+    let ready = std.sync.Channel.new<Packing>(1)
+    defer std.sync.Channel.release(move ready)
+    let wake = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move wake)
     let jobs = std.sync.Channel.new<Source>(1)
     defer std.sync.Channel.release(move jobs)
     provide { SocketPeers } {
         if compacting {
             scope {
-                let worker = fork { work(jobs) }
+                let worker = fork { work(jobs,ready,wake) }
                 defer { jobs.close(); std.tasks.Task.join_ok(move worker) }
-                run_server(root,addr,bucket,group,true,jobs)?
+                run_server(root,addr,bucket,group,true,jobs,ready,wake)?
             }
-        } else { run_server(root,addr,bucket,group,false,jobs)? }
+        } else { run_server(root,addr,bucket,group,false,jobs,ready,wake)? }
     }
 }
 
-priv fn run_server(root: str, addr: std.sys.SocketAddr, bucket: str, group: str, compacting: bool, queue: std.sync.Channel<Source>)
+priv fn run_server(root: str, addr: std.sys.SocketAddr, bucket: str, group: str, compacting: bool, queue: std.sync.Channel<Source>, ready: std.sync.Channel<Packing>, wake: std.sync.Channel<bool>)
     needs { Peers, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads, std.sys.Poll, std.sys.Process, http.Client }
     fails { std.sys.IoError, http.ClientError, InvalidSubject, Corrupt, std.json.Bad } {
     let .Some(lock) = std.sys.Fs.try_lock_path("$root/writer.lock")? else { fail wire_error() }
@@ -135,7 +140,16 @@ priv fn run_server(root: str, addr: std.sys.SocketAddr, bucket: str, group: str,
     defer shutdown_publishers(move pubs)
     let cursor: u64 = 0
     let pending = Group {}
+    let offered = false
     loop {
+        if compacting {
+            if offered && broker.packing.is_none() {
+                let _ = wake.try_send(true)
+                next_job = 0
+            }
+            if ready.try_recv() is .Ok(update) { broker.packing = .Some(update) }
+            offered = broker.packing.is_some()
+        }
         if !clients.is_empty() && (clients.len() >= 128 || pending.bytes >= 262144 ||
             std.sys.Clock.now() >= pending.until) {
             finish_group(mut broker, mut subs, mut clients, mut pending)?

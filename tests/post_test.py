@@ -34,8 +34,8 @@ def build(root, cold=False):
         source = path.read_text().replace('batch: Vec<Write>) -> bool needs { http.Client }',
                                           'batch: Vec<Write>) -> bool needs { http.Client, std.sys.Fs, std.sys.Clock }')
         anchor = '    let bucket = b.stream.bucket'
-        publish = '    put_catalog(bucket,head,tag)?'
-        assert source.count(anchor)==1 and source.count(publish)==2
+        publish = '        if swap_catalog(bucket,head,tag)? {'
+        assert source.count(anchor)==1 and source.count(publish)==1
         source = source.replace('fails { http.ClientError, Corrupt, std.json.Bad } {\n'+anchor,
                                 'fails { std.sys.IoError, http.ClientError, Corrupt, std.json.Bad } {\n'+hold('majority')+anchor,1)
         assert '/majority' in source

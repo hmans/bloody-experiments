@@ -94,6 +94,10 @@ priv fn store_group(mut b: Broker, batch: Vec<Write>) -> bool needs { http.Clien
     raw.push_u32_le(head.checksum)
     frame(mut raw,Record { sequence: slot, subject: "r3.batch", payload })
     let data = std.compress.gzip.compress(raw.view_of())
+    if b.packing is .Some(update) {
+        let _ = install_packing(mut head,update)
+        b.packing = .None
+    }
     head.last = slot
     head.checksum = std.hash.crc32c(data)
     let url = slot_url(bucket,slot,head.checksum)
