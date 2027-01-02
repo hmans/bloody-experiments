@@ -50,3 +50,34 @@ with tempfile.TemporaryDirectory(dir=".context") as directory:
         assert demo(root) == expected and log.read_bytes() == complete
     assert killed
     print(f"lock, {len(complete)-first} torn tails, {killed} process kills passed")
+
+# Kill the release fixture builder while it appends groups of 64 BST1
+# frames. Count complete frames independently, then check every record
+# and verify that open removes only an incomplete suffix.
+history = ".context/crash-history"
+subprocess.run([".context/.blood/bin/blood", "build", "bloodstreamcli.stonehistory.main",
+                "--release", "-o", history], check=True)
+with tempfile.TemporaryDirectory(dir=".context") as directory:
+    log = Path(directory, "bloodstone.log")
+    with subprocess.Popen([history, directory, "build", "8192"], stdout=subprocess.PIPE) as child:
+        while child.poll() is None:
+            if log.exists() and log.stat().st_size >= 10_000_000:
+                child.kill()
+                break
+            time.sleep(0.0002)
+        assert child.wait() < 0
+    size = log.stat().st_size
+    count = end = 0
+    with log.open("rb") as fd:
+        while end + 32 <= size:
+            fd.seek(end)
+            header = fd.read(32)
+            assert header[:4] == b"BST1"
+            next_end = end + 32 + int.from_bytes(header[20:24], "little")
+            if next_end > size:
+                break
+            count += 1
+            end = next_end
+    subprocess.run([history, directory, "initial", str(count)], check=True, capture_output=True)
+    assert log.stat().st_size == end
+    print(f"group append kill recovered {count} complete transactions")

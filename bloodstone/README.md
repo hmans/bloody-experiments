@@ -1,6 +1,6 @@
 # Bloodstone
 
-An embedded Blood event store for one writer on a local filesystem. The
+An embedded Blood event store with one file owner and concurrent writers on a local filesystem. The
 library depends only on the standard library and needs the Fs capability.
 It has no server, subscriptions, remote storage or replication.
 
@@ -48,6 +48,48 @@ durable directory. Never replace, delete or modify the file behind the store.
   that cursor to resume after later commits. Use cursors only with the
   same log. The prototype has no persistent cursor format.
 
+## Concurrent writers
+
+If you already have requests in order, use `commit_group(mut db,requests)`
+for up to 64 transactions. It returns one `Outcome` per request in order.
+An accepted request advances the state for subsequent checks, including
+read-only guards and retries. A stale or rejected request has no effect.
+Each transaction keeps its own BST1 frame and atomicity. A crash can leave
+a complete prefix of the group.
+
+For independent callers, create a `queue()` and one `client(q)` per worker.
+Create all clients before releasing any. Move the clients to worker threads
+and run the following call on the store owner.
+
+```blood
+let stats = bloodstone.serve(mut db,move q,64) { => }?
+```
+
+Each worker calls `submit(c,move request)` and defers `release(move c)`.
+It gets `Accepted(receipt)`, `Stale(conflict)` or `Rejected(error)`.
+The last release closes admission. The owner drains pending requests and
+returns counts of requests, groups and stable syncs. Call `shutdown(move q)`
+if setup fails before starting the owner. The [release driver](../cli/stonehistory.blood)
+shows thread startup and cleanup.
+
+The queue holds 32 validated requests by default. `queue(capacity)` clamps
+the slot count to 1–64. A full queue blocks producers. FIFO order starts
+at admission. Blocked producers retain their requests and can wait longer
+than other producers. Bound worker count and request sizes in the caller.
+At maximum transaction size, 64 slots alone can hold roughly 64 MiB of
+encoded bodies, before allocation overhead, indexes and worker memory.
+The [RSS measurements](HISTORY.md) apply only to the tested workload.
+
+The owner waits for the first request, then uses nonblocking receives.
+It stops at the supplied limit (1–64), an empty queue, or after crossing
+2 MiB of new frames (at most one frame of overshoot). It writes each
+frame as it goes and retains only pending replies. No timer delays a
+lone writer. A group of only retries and rejections needs no sync.
+The empty callback above is an optional place to instrument each sync.
+The benchmark inserts a delay here and still performs the real sync.
+On owner failure, waiting clients receive `Error.Closed`. Treat their
+outcomes as unknown and follow the recovery instructions below.
+
 ## Storage and failure model
 
 One immutable prefix, one binary frame per transaction. A 32-byte BST1
@@ -57,8 +99,11 @@ bucket offsets. IDs, keys and opaque type names are 1–256 UTF-8 bytes.
 Payloads are arbitrary bytes. A request has 1–256 events, up to 256
 expectations and at most 1 MiB of encoded body, including links.
 
-Commit loops over short writes, calls `Fs.sync(.Stable)` once and only
-then publishes both indexes. Open checks the entire prefix, including
+The owner loops over short writes. It updates private offsets provisionally
+so later checks can read earlier frames. Only after `Fs.sync(.Stable)`
+succeeds can callers see new positions or receive replies. An I/O failure
+poisons the handle and prevents access to provisional offsets.
+Open checks the entire prefix, including
 preconditions, deduplication and links. It removes an incomplete final
 append with a consistent header prefix, syncs the file and flushes its
 directory. Complete corrupt frames stop recovery. Checksums detect
@@ -75,14 +120,19 @@ is outside this guarantee.** Stop, repair the storage and recover from a
 known durable copy before resuming. Cached bytes can remain readable after
 a failed flush. A successful reopen and sync alone cannot certify them.
 
-Two maps each hold at most 65,536 bucket offsets. Full IDs and keys resolve
-collisions in backward chains on disk. Recovery and replay retain bounded
+Two dense tables each hold 65,536 bucket offsets. Separate 2 MiB Bloom
+filters skip definite misses on revision and key checks. Recovery rebuilds
+all 5 MiB from the journal. Possible matches always use the original chain.
+Full IDs and keys resolve collisions in backward chains on disk. Recovery and replay retain bounded
 frames, independent of total log size. The chronological helper additionally
 holds up to the caller's event limit. Long chains cost extra reads. Checking
 all prior keys during rebuild can take quadratic time in the worst case.
-There is no compaction, snapshot, group commit or format migration.
+There is no compaction, snapshot or format migration.
 
 ## Verify and measure
+
+See [the 10 GB history and group commit results](HISTORY.md) for the
+opt-in large run with 1, 8 and 64 writers.
 
 ```sh
 .context/.blood/bin/blood test -k stone --release --guard
@@ -92,7 +142,8 @@ python3 bloodstone/bench.py
 
 The regular workspace tests use memory and simulated disks. The local POSIX
 test checks a competing file lock, every cut in the join frame and process
-kills after the first acknowledgement. It checks recovery before retry.
+kills after the first acknowledgement. It also kills a grouped fixture
+builder and checks the recovered prefix. It checks recovery before retry.
 Process kills do not simulate power loss.
 
 The [release driver](../cli/stonebench.blood) writes 64 payload bytes per
@@ -109,7 +160,7 @@ nearest-rank percentiles. Peak process RSS comes from wait4 and includes
 the driver and sample vectors for writes and verification. Open-only workers
 do not retain timing samples. Disk values are maxima across trials.
 
-### Local baseline
+### Historical local baseline before group commit
 
 Apple M4 Max, macOS 27.3.1, Blood 0.0.30 release, local disk. Width is the
 number of aggregates per transaction. Replay counts whole transactions.

@@ -20,8 +20,8 @@ pub enum Error { Invalid, Limit, ReusedKey, Corrupt, Closed }
 pub linear struct Store {
     priv fd: std.os.Fd,
     priv end: Cursor,
-    priv heads: Map<u32,u64>,
-    priv keys: Map<u32,u64>,
+    priv heads: Index,
+    priv keys: Index,
     priv poisoned: bool,
 }
 
@@ -48,8 +48,8 @@ priv fn receipt(f: Frame) -> Receipt {
 
 priv fn publish(mut db: Store, f: Frame) {
     let link = db.end.offset + 1
-    db.keys.insert(bucket(f.request.key),link)
-    for e in f.request.expected { db.heads.insert(bucket(e.id),link) }
+    remember(mut db.keys,f.request.key,link)
+    for e in f.request.expected { remember(mut db.heads,e.id,link) }
     db.end = Cursor { offset: f.end, last: receipt(f).last }
 }
 
@@ -67,16 +67,18 @@ priv fn linked(mut db: Store, link: u64) -> Frame needs { std.sys.Fs } fails { E
     f
 }
 
-priv fn prior_head(f: Frame, key: u32) -> u64 fails { Error } {
+priv fn prior_head(mut db: Store, f: Frame, key: u32) -> u64 fails { Error } {
     for i in 0..f.links.len() {
         if bucket(f.request.expected[i].id)==key { return f.links[i] }
     }
+    db.poisoned = true
     fail Error.Corrupt
 }
 
 priv fn head(mut db: Store, id: str) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !possible(db.heads,id) { return 0 }
     let key = bucket(id)
-    let link = db.heads.lookup(key) ?? 0
+    let link = db.heads.buckets[key.to_u64()]
     while link!=0 {
         let f = linked(mut db,link)?
         for e in f.request.expected {
@@ -86,7 +88,7 @@ priv fn head(mut db: Store, id: str) -> u64 needs { std.sys.Fs } fails { Error, 
                 return rev
             }
         }
-        link = prior_head(f,key)?
+        link = prior_head(mut db,f,key)?
     }
     0
 }
@@ -123,7 +125,7 @@ pub fn replay(mut db: Store, cursor: Cursor) -> Option<Batch> needs { std.sys.Fs
 pub struct History { priv id: str, priv link: u64 }
 pub fn history(mut db: Store, id: str) -> History needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     guard(mut db)?
-    History { id: id.clone(), link: db.heads.lookup(bucket(id)) ?? 0 }
+    History { id: id.clone(), link: db.heads.buckets[bucket(id).to_u64()] }
 }
 
 pub fn load(mut db: Store, mut h: History) -> Vec<Record> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
@@ -131,7 +133,7 @@ pub fn load(mut db: Store, mut h: History) -> Vec<Record> needs { std.sys.Fs } f
     let out: Vec<Record> = []
     while h.link!=0 && out.is_empty() {
         let f = linked(mut db,h.link)?
-        let next = prior_head(f,bucket(h.id))?
+        let next = prior_head(mut db,f,bucket(h.id))?
         for r in move records(f) { if r.event.id==h.id { out.push(r) } }
         h.link = next
     }
@@ -151,7 +153,8 @@ pub fn load_all(mut db: Store, id: str, limit: u64) -> Vec<Record> needs { std.s
 }
 
 priv fn duplicate(mut db: Store, q: Request) -> Option<Receipt> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    let link = db.keys.lookup(bucket(q.key)) ?? 0
+    if !possible(db.keys,q.key) { return .None }
+    let link = db.keys.buckets[bucket(q.key).to_u64()]
     while link!=0 {
         let f = linked(mut db,link)?
         if f.request.key==q.key {
@@ -168,7 +171,7 @@ priv fn check_heads(mut db: Store, q: Request) -> Vec<u64> needs { std.sys.Fs } 
     for e in q.expected {
         let actual = head(mut db,e.id)?
         if actual!=e.revision { fail Conflict { id: e.id.clone(), actual } }
-        links.push(db.heads.lookup(bucket(e.id)) ?? 0)
+        links.push(db.heads.buckets[bucket(e.id).to_u64()])
     }
     links
 }
@@ -177,11 +180,28 @@ priv fn check_heads(mut db: Store, q: Request) -> Vec<u64> needs { std.sys.Fs } 
 /// After storage EIO, recover from trusted durable media before retrying.
 pub fn commit(mut db: Store, q: Request) -> Receipt
     needs { std.sys.Fs } fails { Conflict, Error, std.sys.IoError } {
-    if !valid(q) { fail Error.Invalid }
     guard(mut db)?
+    let offset = db.end.offset
+    let result = append(mut db,q)?
+    flush(mut db,offset)?
+    result
+}
+
+priv fn flush(mut db: Store, offset: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if db.end.offset==offset { return }
+    db.poisoned = true
+    std.sys.Fs.sync(db.fd,.Stable)?
+    db.poisoned = false
+}
+
+// Only the exclusive owner can see these provisional offsets. Later
+// requests follow them just as they would after separate commits.
+priv fn append(mut db: Store, q: Request) -> Receipt
+    needs { std.sys.Fs } fails { Conflict, Error, std.sys.IoError } {
+    if !valid(q) { fail Error.Invalid }
     if duplicate(mut db,q)? is .Some(old) { return old }
     let links = check_heads(mut db,q)?
-    let f = Frame { request: q.clone(), links, prior: db.keys.lookup(bucket(q.key)) ?? 0,
+    let f = Frame { request: q.clone(), links, prior: db.keys.buckets[bucket(q.key).to_u64()],
         first: db.end.last+1, end: 0 }
     let bytes = encode(f,db.end.offset)
     if bytes.len()>std.sys.MAX_FILE_LEN-db.end.offset { fail Error.Limit }
@@ -193,7 +213,6 @@ pub fn commit(mut db: Store, q: Request) -> Receipt
         if n==0 { fail Error.Closed }
         at += n
     }
-    std.sys.Fs.sync(db.fd,.Stable)?
     publish(mut db,f)
     db.poisoned = false
     receipt(f)
@@ -206,7 +225,7 @@ priv fn recover(mut db: Store) needs { std.sys.Fs } fails { Error, std.sys.IoErr
             std.sys.Fs.truncate(db.fd,db.end.offset)?
             break
         }
-        if f.prior!=(db.keys.lookup(bucket(f.request.key)) ?? 0) { fail Error.Corrupt }
+        if f.prior!=db.keys.buckets[bucket(f.request.key).to_u64()] { fail Error.Corrupt }
         let old = duplicate(mut db,f.request) catch { Error.ReusedKey => fail Error.Corrupt, _ => ? }
         if old is .Some(_) { fail Error.Corrupt }
         let links = check_heads(mut db,f.request) catch { Conflict => fail Error.Corrupt, _ => ? }
@@ -221,7 +240,7 @@ priv fn recover(mut db: Store) needs { std.sys.Fs } fails { Error, std.sys.IoErr
 pub fn open(root: str) -> Store needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     if root.is_empty() { fail Error.Invalid }
     let fd = std.sys.Fs.open("$root/bloodstone.log",.ReadWriteCreateNoFollow)?
-    let db = Store { fd, end: start(), heads: Map.new(), keys: Map.new(), poisoned: false }
+    let db = Store { fd, end: start(), heads: index(), keys: index(), poisoned: false }
     errdefer close(move db)
     std.sys.Fs.lock(db.fd,.ExclusiveNonBlocking)?
     if std.sys.Fs.stat_fd(db.fd)?.kind!=.File { fail Error.Invalid }

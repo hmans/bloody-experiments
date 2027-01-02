@@ -186,3 +186,217 @@ test "stone rejects inconsistent tail prefixes and stops after live corruption" 
         assert rejected(mut db,sample(1))
     }
 }
+
+test "stone group orders checks, retries and guarded transactions" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/db")?
+        let db = open("/db")?
+        defer close(move db)
+        let stale = sample(0)
+        stale.key = "stale"
+        let bad = sample(1)
+        bad.key = "key/0"
+        let guard = sample(1)
+        guard.key = "guard"
+        guard.expected[2].revision = 1
+        let results = commit_group(mut db,[sample(0),stale,bad,sample(0),guard,sample(1)])?
+        assert results.len()==6
+        let .Accepted(first) = results[0] else { assert false; return }
+        let .Stale(conflict) = results[1] else { assert false; return }
+        assert conflict.id=="a" && conflict.actual==2
+        assert results[2] is .Rejected(.ReusedKey)
+        let .Accepted(retry) = results[3] else { assert false; return }
+        assert first.last==3 && retry.first==1 && retry.last==3
+        assert results[4] is .Stale(_)
+        let .Accepted(last) = results[5] else { assert false; return }
+        assert last.first==4 && last.last==6
+        assert revision(mut db,"a")?==4 && revision(mut db,"b")?==2
+    }
+}
+
+priv fn enqueue(q: Queue, reply: std.sync.Channel<Outcome>, n: u64) {
+    match move q.inbox.try_send(Pending { request: sample(n), reply: reply.sink() }) {
+        .Ok(_) => {}
+        .Err(reason) => {
+            match move reason {
+                .Closed { item } => abandon(move item)
+                .Full { item } => abandon(move item)
+            }
+            assert false
+        }
+    }
+}
+
+test "stone queued short write, second write failure and failed group sync" {
+    for mode in 0..4 {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+            std.sim.Env.seed(193)
+            std.sys.Fs.create_dir("/db")?
+            {
+                let db = open("/db")?
+                defer close(move db)
+                let q = queue()
+                let replies = std.sync.Channel.new<Outcome>(3)
+                defer std.sync.Channel.release(move replies)
+                enqueue(q,replies,0)
+                enqueue(q,replies,1)
+                enqueue(q,replies,2)
+                q.inbox.close()
+                // Open takes two syncs, followed by two writes and a sync.
+                std.sim.Env.disk_faults(std.sim.SimFsFaults { space: 0,
+                    short_write_at: if mode==3 { 2 } else { 0 },
+                    eio_at: if mode==0 || mode==3 { 0 } else { mode+3 }, drop_dirty_on_sync_eio: true })
+                let calls: u64 = 0
+                let stats: Option<Stats> = try serve(mut db,move q,2) { => calls += 1 }
+                assert calls==if mode==0 { 2 } else if mode==2 { 1 } else { 0 }
+                if mode==0 {
+                    let .Some(s) = stats else { assert false; return }
+                    assert s.groups==2 && s.syncs==2 && replies.len()==3
+                } else {
+                    assert stats is .None
+                    assert replies.len()==0
+                    assert replies.is_closed()
+                    assert db.poisoned
+                    assert rejected(mut db,sample(0))
+                }
+            }
+            std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            if mode!=3 { std.sim.Env.disk_crash() }
+            let db = open("/db")?
+            defer close(move db)
+            assert revision(mut db,"b")?==if mode==0 { 3 } else if mode==3 { 1 } else { 0 }
+            for n in 0..3 { assert commit(mut db,sample(n))?.last==(n+1)*3 }
+        }
+    }
+}
+
+test "stone inconsistent chain poisons a provisional group" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/db")?
+        let db = open("/db")?
+        defer close(move db)
+        let _ = commit(mut db,sample(0))?
+        let other = Request { key: "other", expected: [Expect { id: "other", revision: 0 }],
+            events: [Event { id: "other", kind: "x", payload: [] }] }
+        let link = db.end.offset+1
+        let _ = commit(mut db,other)?
+        db.heads.buckets[bucket("a").to_u64()] = link
+        other.key = "next"
+        other.expected[0].revision = 1
+        let result: Option<Vec<Outcome>> = try commit_group(mut db,[other.clone(),sample(1)])
+        assert result is .None && db.poisoned && rejected(mut db,other)
+    }
+}
+
+priv fn contender(move c: Client, key: str) -> u64 {
+    defer release(move c)
+    let q = sample(0)
+    q.key = key.clone()
+    let .Ok(result) = try submit(c,move q) else { return 0 }
+    match result {
+        .Accepted(r) => if r.last==3 { 1 } else { 0 }
+        .Stale(e) => if e.id=="a" && e.actual==2 { 2 } else { 0 }
+        .Rejected(_) => 0
+    }
+}
+
+test "stone concurrent writers race for one revision" {
+    provide { std.sys.MemFs, std.sys.Threads.Live } {
+        std.sys.Fs.create_dir("/db")?
+        let db = open("/db")?
+        defer close(move db)
+        let empty = serve(mut db,queue(),64) { => }?
+        assert empty.groups==0
+        let q = queue()
+        let left = client(q)
+        let right = client(q)
+        let a = match move std.sys.Thread.spawn(move left, { move c => contender(move c,"left") }) {
+            .Ok(t) => move t
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error } = move e
+                release(move arg)
+                release(move right)
+                shutdown(move q)
+                fail error
+            }
+        }
+        let b = match move std.sys.Thread.spawn(move right, { move c => contender(move c,"right") }) {
+            .Ok(t) => move t
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error } = move e
+                release(move arg)
+                shutdown(move q)
+                let _ = std.sys.Thread.join(move a)
+                fail error
+            }
+        }
+        let result: Option<Stats> = try serve(mut db,move q,64) { => }
+        let score = std.sys.Thread.join(move a)+std.sys.Thread.join(move b)
+        let .Some(s) = result else { assert false; return }
+        assert score==3 && s.requests==2 && s.syncs==1
+        assert revision(mut db,"a")?==2 && revision(mut db,"b")?==1
+    }
+}
+
+test "stone queue caps admission and skips sync for retries" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/db")?
+        let db = open("/db")?
+        defer close(move db)
+        let _ = commit(mut db,sample(0))?
+        let replies = std.sync.Channel.new<Outcome>(1)
+        defer std.sync.Channel.release(move replies)
+        let q = queue(1)
+        enqueue(q,replies,0)
+        match move q.inbox.try_send(Pending { request: sample(1), reply: replies.sink() }) {
+            .Ok(_) => assert false
+            .Err(reason) => match move reason {
+                .Full { item } => abandon(move item)
+                .Closed { item } => { abandon(move item); assert false }
+            }
+        }
+        let stats = serve(mut db,move q,64) { => assert false }?
+        assert stats.groups==1 && stats.requests==1 && stats.syncs==0
+        let .Ok(.Accepted(old)) = replies.try_recv() else { assert false; return }
+        assert old.first==1 && old.last==3
+    }
+}
+
+test "stone owner failure wakes a producer at capacity" {
+    provide { std.sys.MemFs, std.sys.Threads.Live } {
+        std.sys.Fs.create_dir("/db")?
+        let db = open("/db")?
+        defer close(move db)
+        let q = queue(1)
+        let reply = std.sync.Channel.new<Outcome>(1)
+        defer std.sync.Channel.release(move reply)
+        enqueue(q,reply,0)
+        let started = std.sync.Shared.new(std.sync.Latch.new(1))
+        defer std.sync.Shared.release(move started)
+        let job = (client(q),started.share())
+        let thread = match move std.sys.Thread.spawn(move job, { move j =>
+            let (c,signal) = move j
+            defer std.sync.Shared.release(move signal)
+            defer release(move c)
+            let request = sample(1)
+            signal.with { latch => latch.count_down() }
+            let result: Option<Outcome> = try submit(c,move request)
+            result is .None
+        }) {
+            .Ok(t) => move t
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error } = move e
+                let (c,signal) = move arg
+                std.sync.Shared.release(move signal)
+                release(move c)
+                shutdown(move q)
+                fail error
+            }
+        }
+        started.with { latch => latch.wait() }
+        db.poisoned = true
+        let stats: Option<Stats> = try serve(mut db,move q,64) { => }
+        let failed = std.sys.Thread.join(move thread)
+        assert failed && stats is .None && reply.is_closed() && reply.len()==0
+    }
+}
