@@ -4,6 +4,8 @@ namespace bloodstream
 // slots. A slot in the physical stream is one complete client batch.
 @derive(std.Json)
 priv struct Vote {
+    quorum: bool = false,
+    tip: u32 = 0,
     group: str = "",
     epoch: str = "",
     id: u64 = 0,
@@ -64,29 +66,33 @@ priv fn index_batch(mut b: Broker, batch: Vec<Write>) {
     b.r.vote.value.clear()
 }
 
-priv fn restore_r3(move stream: Stream, addr: std.sys.SocketAddr, group: str) -> Broker
+priv fn restore_r3(move stream: Stream, addr: std.sys.SocketAddr, group: str, quorum: bool = false) -> Broker
     needs { std.sys.Fs, http.Client }
     fails { std.sys.IoError, http.ClientError, InvalidSubject, Corrupt, std.json.Bad } {
     let r = config(group, addr)?
     let bytes = std.sys.Fs.read("${stream.root}/r3.json")?
     let vote = read_votes(bytes)?
-    if vote.id != r.vote.id || vote.group != group { fail Corrupt {} }
+    if quorum!=vote.quorum || (quorum && vote.epoch.is_empty()) || vote.id != r.vote.id || vote.group != group { fail Corrupt {} }
     if stream.bucket.is_empty() != vote.epoch.is_empty() { fail Corrupt {} }
     let b = Broker { stream, r, heads: Map.new(), records: [] }
     let log = Replay {}
     if b.stream.bucket.is_empty() {
         log = b.stream.replay(">")?
     } else {
-        let (head,_) = catalog(b.stream.bucket,group,2000)?
-        if head.epoch != vote.epoch || vote.base + vote.suffix.len() > head.last { fail Corrupt {} }
+        let (head,_) = catalog(b.stream.bucket,group,2000,quorum)?
+        if head.epoch != vote.epoch || (!quorum && vote.base + vote.suffix.len() > head.last) { fail Corrupt {} }
         b.r.vote.epoch = vote.epoch.clone()
         b.r.dir = Directory { path: "${b.stream.root}/slots.idx" }
         std.sys.Fs.write_durable(b.r.dir.path,[],.Stable)?
         b.r.dir.subjects.path = "${b.stream.root}/subjects.idx"
         std.sys.Fs.write_durable(b.r.dir.subjects.path,[],.Stable)?
         cold_history(mut b,head,vote)?
+        if quorum {
+            recover_ring(mut b,vote)?
+            vote.tip = b.r.dir.checksum
+        }
         vote.suffix.clear()
-        vote.base = head.last
+        vote.base = slots(b.r)
     }
     for item in log.records {
         if item.subject != "r3.batch" || item.sequence != slots(b.r) + 1 { fail Corrupt {} }
@@ -137,14 +143,9 @@ priv fn promote(mut b: Broker, batch: Vec<Write>, checksum: u32, address: SlotLo
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let slot = slots(b.r) + 1
     if !b.r.vote.epoch.is_empty() {
-        write_entry(b.r.dir,slot,b.r.dir.count+batch.len(),checksum,address)?
-        b.r.dir.slots = slot
-        b.r.dir.checksum = checksum
-        for item in batch {
-            b.r.dir.count += 1
-            let seq = b.r.dir.count
-            subject_row(mut b.r.dir.subjects,item.subject,seq,false)?
-        }
+        let check = if b.r.vote.quorum { save_chosen(b.r.dir,slot,batch)? } else { checksum }
+        if b.r.vote.quorum { b.r.vote.tip = check }
+        index_chosen(mut b,batch,check,address)?
         b.r.vote.base = slot
         b.r.vote.slot = 0
         b.r.vote.accepted = 0
@@ -155,6 +156,19 @@ priv fn promote(mut b: Broker, batch: Vec<Write>, checksum: u32, address: SlotLo
     b.r.suffix_bytes += payload.len()
     b.r.vote.suffix.push(Record { sequence: slot, subject: "r3.batch", payload })
     index_batch(mut b, batch)
+}
+
+priv fn index_chosen(mut b: Broker, batch: Vec<Write>, checksum: u32, address: SlotLocation)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let slot = slots(b.r)+1
+    write_entry(b.r.dir,slot,b.r.dir.count+batch.len(),checksum,address)?
+    b.r.dir.slots = slot
+    b.r.dir.checksum = checksum
+    for item in batch {
+        b.r.dir.count += 1
+        let seq = b.r.dir.count
+        subject_row(mut b.r.dir.subjects,item.subject,seq,false)?
+    }
 }
 
 // The current frame already protects every slot. Move the committed prefix
@@ -185,12 +199,13 @@ priv fn accept_value(mut b: Broker, batch: Vec<Write>) needs { std.sys.Fs } fail
 
 priv fn peer_group(r: Replica) -> str {
     if r.vote.epoch.is_empty() { return r.vote.group.clone() }
+    if r.vote.quorum { return "${r.vote.group}/quorum/${r.vote.epoch}" }
     "${r.vote.group}/${r.vote.epoch}"
 }
 
 priv fn peer_reply(b: Broker, status: str) -> Response {
     Response { v: 1, status: status.clone(), head: sequence_head(b), ballot: b.r.vote.promised,
-        slot: slots(b.r) + 1 }
+        slot: slots(b.r) + 1, members: peer_group(b.r) }
 }
 
 // Only exact-prefix voters count. A stale candidate cannot displace a
@@ -198,7 +213,10 @@ priv fn peer_reply(b: Broker, status: str) -> Response {
 priv fn peer_request(mut b: Broker, req: Request) -> Response
     needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     let slot = slots(b.r) + 1
-    if req.group != peer_group(b.r) || req.ballot == 0 || req.ballot > 9000000000000000000 ||
+    // A foreign generation has no authority even to inhibit an election.
+    if req.group != peer_group(b.r) { return Response { v: 1, status: "foreign", head: 0 } }
+    if req.op=="status" { return peer_reply(b,if b.r.leader { "leader" } else { "follower" }) }
+    if req.ballot == 0 || req.ballot > 9000000000000000000 ||
         req.ballot < b.r.vote.promised || req.start < slot ||
         (req.op != "prepare" && req.op != "beat" && req.op != "accept" && req.op != "learn") {
         return peer_reply(b, "reject")
@@ -208,6 +226,11 @@ priv fn peer_request(mut b: Broker, req: Request) -> Response
         persist(b.stream.root, b.r.vote)?
     }
     step_down(mut b.r)
+    if b.r.vote.quorum && req.archived_slot>b.r.dir.archived {
+        // A leader only advertises a published prefix. Limit the local
+        // watermark to groups already indexed here.
+        b.r.dir.archived = if req.archived_slot<slot { req.archived_slot } else { slot-1 }
+    }
     // Only the same proposer in the same ballot can certify its previous
     // value by advancing one slot. Other cases require explicit repair.
     if req.start == slot + 1 && (req.op == "accept" || req.op == "beat") &&
@@ -218,11 +241,13 @@ priv fn peer_request(mut b: Broker, req: Request) -> Response
     if req.start != slots(b.r) + 1 { return peer_reply(b, "behind") }
     if req.op == "prepare" {
         let response = peer_reply(b, "ok")
+        response.archived_slot = b.r.dir.archived
         response.actual = b.r.vote.accepted
         response.value = b.r.vote.value.clone()
         return response
     }
     if req.op == "beat" { return peer_reply(b, "ok") }
+    if b.r.vote.quorum && slots(b.r)-b.r.dir.archived>=ring_size() { return peer_reply(b,"reject") }
     if req.batch.is_empty() || std.json.encode(req.batch).len() > 900000 { return peer_reply(b, "reject") }
     if req.op == "learn" {
         promote(mut b, req.batch,req.checksum,req.location ?? SlotLocation {})?
@@ -259,18 +284,21 @@ priv fn contact(mut r: Replica, index: u64, op: str, batch: Vec<Write>) -> Optio
     if std.sys.Clock.now() < r.retry[index] { return .None }
     let addr = r.members[index]
     let req = Request { v: 1, group: peer_group(r), ballot: r.vote.promised,
-        op: op.clone(), checksum: r.dir.checksum, start: slots(r) + 1, batch: batch.clone() }
+        op: op.clone(), archived_slot: r.dir.archived, checksum: r.dir.checksum, start: slots(r) + 1, batch: batch.clone() }
     let .Ok(reply) = try Peers.rpc(addr, req, 100000000) else {
         r.retry[index] = std.sys.Clock.now() + 500000000
         return .None
     }
+    if reply.members!=req.group { return .None }
     if reply.ballot > r.vote.promised || reply.slot > req.start {
         if reply.ballot > r.seen { r.seen = reply.ballot }
         return .Some(reply.clone())
     }
     if reply.status == "behind" && reply.slot > 0 {
         let next = reply.slot
+        let until = std.sys.Clock.now()+50000000
         while next < req.start && next - reply.slot < 32 {
+            if r.vote.quorum && std.sys.Clock.now()>=until { return .None }
             let (_,checksum,value) = if r.vote.epoch.is_empty() {
                 (r.dir.count,r.dir.checksum,r.history[next-1].clone())
             } else {
@@ -278,13 +306,13 @@ priv fn contact(mut r: Replica, index: u64, op: str, batch: Vec<Write>) -> Optio
                 group
             }
             let copy = Request { v: 1, group: peer_group(r), ballot: req.ballot,
-                op: "learn", start: next, checksum, batch: value }
+                op: "learn", archived_slot: r.dir.archived, start: next, checksum, batch: value }
             if !r.vote.epoch.is_empty() {
                 let .Ok(loc) = try entry(r.dir,next) else { return .None }
                 if loc.pack!=0 { copy.location = .Some(loc) }
             }
             let .Ok(done) = try Peers.rpc(addr, copy, 100000000) else { return .None }
-            if done.status != "ok" || done.slot != next + 1 { return .None }
+            if done.members!=req.group || done.status != "ok" || done.slot != next + 1 { return .None }
             next += 1
         }
         if next < req.start { return .None }
@@ -306,9 +334,15 @@ priv fn round_trip(mut r: Replica, op: str, batch: Vec<Write>) -> Round
     for i in 0..3 {
         if i + 1 == r.vote.id { continue }
         let .Some(reply) = contact(mut r, i, op, batch) else { continue }
+        if reply.members!=peer_group(r) { continue }
         if reply.ballot > r.vote.promised || reply.slot > slots(r) + 1 { stale = true }
         if reply.status != "ok" || reply.ballot != r.vote.promised || reply.slot != slots(r) + 1 { continue }
         quorum = true
+        // The intersecting acceptor may know of a newer publication.
+        // Transfer its space credit before re-proposing a full-ring accept.
+        if r.vote.quorum && op=="prepare" && reply.archived_slot>r.dir.archived && reply.archived_slot<=slots(r) {
+            r.dir.archived = reply.archived_slot
+        }
         if op == "prepare" && reply.actual > best {
             best = reply.actual
             value = reply.value.clone()
@@ -324,7 +358,7 @@ priv fn propose(mut b: Broker, batch: Vec<Write>) -> bool
         step_down(mut b.r)
         return false
     }
-    if !b.r.vote.epoch.is_empty() {
+    if !b.r.vote.epoch.is_empty() && !b.r.vote.quorum {
         let saved = store_group(mut b,batch) catch {
             http.ClientError.Request { .. } | http.ClientError.Response { .. } => false,
             _ => fail std.sys.IoError { kind: .Invalid, path: "R3 archive identity or history mismatch" }
@@ -351,7 +385,8 @@ priv fn tick(mut b: Broker) needs { Peers, std.sys.Net, std.sys.Clock, std.sys.F
         let high = if b.r.seen > b.r.vote.promised { b.r.seen } else { b.r.vote.promised }
         for i in 0..3 {
             if i + 1 == b.r.vote.id { continue }
-            let .Ok(other) = try Peers.rpc(b.r.members[i], Request { v: 1, op: "status" }, 150000000) else { continue }
+            let .Ok(other) = try Peers.rpc(b.r.members[i], Request { v: 1, op: "status", group: peer_group(b.r) }, 150000000) else { continue }
+            if other.members!=peer_group(b.r) { continue }
             // Skip ballots already promised by a follower. A status reply
             // neither counts as a vote nor entitles a follower to delay us.
             if other.status == "follower" && other.ballot > high { high = other.ballot }
@@ -412,7 +447,7 @@ priv fn voted(mut r: Replica, fd: Option<std.os.Fd>, mut a: Answer) -> bool need
     if a.bytes.len() < size + 4 { return false }
     a.done = true
     let .Ok(reply) = try std.json.decode_bytes<Response>(a.bytes.view_of()[4..4 + size]) else { return false }
-    if reply.v != 1 { return false }
+    if reply.v != 1 || reply.members!=peer_group(r) { return false }
     if reply.ballot > r.seen { r.seen = reply.ballot }
     a.behind = reply.status == "behind"
     reply.status == "ok" && reply.ballot == r.vote.promised && reply.slot == slots(r) + 1
@@ -421,7 +456,7 @@ priv fn voted(mut r: Replica, fd: Option<std.os.Fd>, mut a: Answer) -> bool need
 priv fn parallel_vote(mut b: Broker, batch: Vec<Write>) -> bool
     needs { Peers, std.sys.Net, std.sys.Clock, std.sys.Fs, http.Client } fails { std.sys.IoError } {
     let body = std.json.encode(Request { v: 1, group: peer_group(b.r), ballot: b.r.vote.promised,
-        op: "accept", checksum: b.r.dir.checksum, start: slots(b.r) + 1, batch: batch.clone() })
+        op: "accept", archived_slot: b.r.dir.archived, checksum: b.r.dir.checksum, start: slots(b.r) + 1, batch: batch.clone() })
     let i = b.r.vote.id % 3
     let j = (i + 1) % 3
     let left = launch(mut b.r, i, body)

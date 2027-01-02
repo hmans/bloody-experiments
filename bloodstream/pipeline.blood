@@ -41,7 +41,8 @@ pub fn Pipeline.publish(mut p: Pipeline, requests: Vec<Request>, timeout: u64 = 
     for i in 0..requests.len() {
         let buf = receive_frame(p.fd, until)?
         let .Ok(reply) = try std.json.decode_bytes<Response>(buf.view_of()) else { fail wire_error() }
-        if reply.v != 1 || (reply.status != "ok" && reply.status != "invalid" && reply.status != "conflict") {
+        if reply.v != 1 || (reply.status != "ok" && reply.status != "invalid" &&
+            reply.status != "backpressure" && reply.status != "conflict") {
             fail wire_error()
         }
         if reply.status == "ok" && (reply.first == 0 || reply.head < reply.first ||

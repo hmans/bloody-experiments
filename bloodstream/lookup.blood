@@ -4,6 +4,8 @@ namespace bloodstream
 // Restored entries count records AFTER the slot, live entries store its
 // inclusive end. This permits one reverse traversal without buffering slots.
 priv struct Directory {
+    ring: str = "",
+    archived: u64 = 0,
     group: str = "",
     epoch: str = "",
     path: str = "",
@@ -91,10 +93,19 @@ priv struct Window {
 
 priv fn read_slot(d: Directory, slot: u64, initial: SlotLocation, mut window: Window, until: u64, timeout: u64 = 100) -> (Record,u32)
     needs { http.Client, std.sys.Fs } fails { http.ClientError, Corrupt, std.sys.IoError } {
+    // Keep recent archived extents useful for repair during an outage.
+    // A restore may not have them. Only published slots can fall back.
+    if !d.ring.is_empty() && slot+ring_size()>d.slots {
+        if (try read_chosen(d.ring,slot)) is .Ok(data) {
+            if (try decode_slot(data,slot,initial.checksum)) is .Ok(found) { return found }
+        }
+        if slot>d.archived { fail Corrupt {} }
+    }
     let loc = initial
     if loc.pack==0 {
         let loose: Option<(Record,u32)> = try cold_slot(d.bucket,slot,loc.checksum,timeout)
         if loose is .Some(value) { return value }
+        if !d.ring.is_empty() { fail Corrupt {} }
         loc = relocated(d,slot,loc.checksum)?
     }
     let offset = loc.offset.to_u64()
@@ -169,6 +180,11 @@ priv fn cold_page(d: Directory, start: u64) -> Vec<Record>
 priv fn stage_client(mut pending: Group, b: Broker, req: Request, bytes: u64)
     needs { std.sys.Fs } {
     let base = sequence_head(b)
+    if b.r.vote.quorum && slots(b.r)-b.r.dir.archived>=ring_size() {
+        pending.bytes += bytes
+        pending.replies.push(Response { v: 1, status: "backpressure", head: base })
+        return
+    }
     if !b.r.vote.epoch.is_empty() && req.filter.len() <= 256 &&
         (try last_matching(pending.heads,req.filter)).ok() == .Some(0) {
         let .Ok(actual) = try disk_head(b.r.dir,req.filter) else {
@@ -177,9 +193,14 @@ priv fn stage_client(mut pending: Group, b: Broker, req: Request, bytes: u64)
             return
         }
         stage(mut pending,b.heads,base,req,bytes,.Some(actual))
-        return
+    } else {
+        stage(mut pending,b.heads,base,req,bytes)
     }
-    stage(mut pending,b.heads,base,req,bytes)
+    if !b.r.vote.epoch.is_empty() {
+        let i = pending.replies.len()-1
+        pending.replies[i].epoch = b.r.vote.epoch.clone()
+        pending.replies[i].durability = if b.r.vote.quorum { "quorum" } else { "object" }
+    }
 }
 
 // A voter can sleep through publication and deletion. Use a sparse

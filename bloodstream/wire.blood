@@ -15,6 +15,7 @@ pub struct Request {
     pub cursor: Option<u64> = .None,
     pub checksum: u32 = 0,
     pub location: Option<SlotLocation> = .None,
+    pub archived_slot: u64 = 0,
     pub forwarded: bool = false,
     pub group: str = "",
     pub ballot: u64 = 0,
@@ -25,6 +26,10 @@ pub struct Request {
 pub struct Response {
     pub v: u64,
     pub status: str,
+    pub durability: str = "",
+    pub epoch: str = "",
+    pub archived: u64 = 0,
+    pub archived_slot: u64 = 0,
     pub members: str = "",
     pub head: u64,
     pub first: u64 = 0,

@@ -1,0 +1,127 @@
+namespace bloodstream
+
+// One complete group per fixed extent. A later vote may drop its accepted value
+// only after this extent is stable. A crash before that vote leaves an
+// unreferenced extent and the old accepted value for prepare to resolve.
+priv fn ring_size() -> u64 { 64 }
+
+priv fn ring_offset(slot: u64) -> u64 { (slot%ring_size())*1048576 }
+
+priv fn read_chosen(root: str, slot: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("$root/chosen",.ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let offset = ring_offset(slot)
+    let size = std.bytes.load_u64_le(std.sys.Fs.read_exact_at(fd,offset,8)?,0)
+    if size==0 || size>1048568 { fail wire_error() }
+    std.sys.Fs.read_exact_at(fd,offset+8,size)?
+}
+
+priv fn save_chosen(d: Directory, slot: u64, batch: Vec<Write>) -> u32
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if slot>d.archived+ring_size() { fail wire_error() }
+    let raw = std.bytes.Bytes.new()
+    raw.push_u32_le(d.checksum)
+    frame(mut raw,Record { sequence: slot, subject: "r3.batch", payload: std.json.encode(batch) })
+    let data = std.compress.gzip.compress(raw.view_of())
+    if data.len()>1048568 { fail wire_error() }
+    let fd = std.sys.Fs.open("${d.ring}/chosen",.ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(data.len())
+    out.push_bytes(data)
+    if std.sys.Fs.write_at(fd,ring_offset(slot),out.view_of())?!=out.len() { fail wire_error() }
+    std.sys.Fs.sync(fd,.Stable)?
+    std.hash.crc32c(data)
+}
+
+// Rebuild the archive first. It can cover a local accept or even pass
+// this voter. Otherwise verify every link up to the durable vote's tip.
+priv fn recover_ring(mut b: Broker, vote: Vote)
+    needs { std.sys.Fs } fails { std.sys.IoError, Corrupt, std.json.Bad } {
+    let last = b.r.dir.slots
+    if !vote.suffix.is_empty() || vote.base>last+ring_size() { fail Corrupt {} }
+    b.r.dir.ring = b.stream.root.clone()
+    b.r.dir.archived = last
+    while b.r.dir.slots<vote.base {
+        let slot = b.r.dir.slots+1
+        let data = read_chosen(b.r.dir.ring,slot)?
+        let check = std.hash.crc32c(data)
+        let (record,link) = decode_slot(data,slot,check)?
+        if link!=b.r.dir.checksum || record.payload.len()>900000 { fail Corrupt {} }
+        let batch = std.json.decode<Vec<Write>>(record.payload)?
+        if batch.is_empty() { fail Corrupt {} }
+        index_chosen(mut b,batch,check,SlotLocation {})?
+    }
+    if entry(b.r.dir,vote.base)?.checksum!=vote.tip { fail Corrupt {} }
+}
+
+priv struct Upload {
+    bucket: str,
+    group: str,
+    epoch: str,
+    path: str,
+    root: str,
+    next: u64,
+    committed: u64,
+}
+
+@derive(Copy)
+priv struct Progress {
+    last: u64 = 0,
+    fenced: bool = false,
+    failed: u64 = 0,
+}
+
+// Re-read the CAS authority on every attempt. A lost reply or another
+// leader may have published several links. Match the chain before eviction.
+priv fn archive_slot(job: Upload) -> Progress
+    needs { std.sys.Fs, http.Client } fails { std.sys.IoError, http.ClientError, Corrupt, std.json.Bad } {
+    let (head,tag) = catalog(job.bucket,job.group,2000,true)?
+    if head.epoch!=job.epoch { return Progress { fenced: true } }
+    if head.last>job.committed { return Progress {} }
+    let d = Directory { path: job.path.clone() }
+    if head.last+1<job.next || entry(d,head.last)?.checksum!=head.checksum { fail Corrupt {} }
+    if head.last>=job.next { return Progress { last: head.last } }
+    let data = read_chosen(job.root,job.next)?
+    let check = entry(d,job.next)?.checksum
+    let (_,link) = decode_slot(data,job.next,check)?
+    if link!=head.checksum { fail Corrupt {} }
+    immutable(slot_url(job.bucket,job.next,check),data)?
+    head.last = job.next
+    head.checksum = check
+    if !swap_catalog(job.bucket,head,tag)? { return Progress {} }
+    Progress { last: head.last }
+}
+
+priv fn archive_loop(jobs: std.sync.Channel<Upload>, done: std.sync.Channel<Progress>)
+    needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    loop {
+        let .Ok(job) = try jobs.recv() else { return }
+        let progress = archive_slot(job) catch {
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => Progress {},
+            std.sys.IoError { .. } | Corrupt {} | std.json.Bad { .. } => Progress { failed: job.next }
+        }
+        if progress.last==0 && !progress.fenced && progress.failed==0 {
+            std.sys.Clock.sleep(.{ ns: 50000000 })
+        }
+        let _ = done.try_send(progress)
+    }
+}
+
+priv fn pump_archive(mut b: Broker, jobs: std.sync.Channel<Upload>, done: std.sync.Channel<Progress>, mut busy: bool)
+    fails { std.sys.IoError } {
+    if done.try_recv() is .Ok(progress) {
+        busy = false
+        // An old job may race a newer leader recycling an archived
+        // extent. An integrity or disk failure on a pending slot is fatal.
+        if progress.fenced || progress.failed>b.r.dir.archived {
+            fail std.sys.IoError { kind: .Invalid, path: "R3 archive identity, disk or history mismatch" }
+        }
+        if progress.last>b.r.dir.archived { b.r.dir.archived = progress.last }
+    }
+    if busy || !b.r.leader || b.r.dir.archived>=slots(b.r) { return }
+    busy = jobs.try_send(Upload { bucket: b.stream.bucket.clone(), group: b.r.vote.group.clone(),
+        epoch: b.r.vote.epoch.clone(), root: b.stream.root.clone(), path: b.r.dir.path.clone(),
+        next: b.r.dir.archived+1, committed: slots(b.r) }) is .Ok
+}

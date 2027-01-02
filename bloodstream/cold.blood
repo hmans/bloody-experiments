@@ -20,14 +20,15 @@ priv fn cold_get(url: str, timeout: u64 = 100) -> http.ClientResponse needs { ht
     http.Client.execute(req)?.filter_status_ok()?
 }
 
-priv fn catalog(bucket: str, group: str, timeout: u64 = 100) -> (Catalog,str) needs { http.Client }
+priv fn catalog(bucket: str, group: str, timeout: u64 = 100, quorum: bool = false) -> (Catalog,str) needs { http.Client }
     fails { http.ClientError, Corrupt, std.json.Bad } {
     let resp = cold_get("$bucket/r3-head.json",timeout)?
     let tag = resp.header("etag") ?? fail Corrupt {}
     let env = std.json.decode_bytes<Envelope>(resp.bytes())?
     if crc(env.data) != env.checksum { fail Corrupt {} }
     let head = std.json.decode<Catalog>(env.data)?
-    if (head.version != 2 && head.version != 3) || head.packed>head.last ||
+    let valid = if quorum { head.version==4 && head.packed==0 } else { head.version==2 || head.version==3 }
+    if !valid || head.packed>head.last ||
         (head.version==2 && head.packed!=0) || head.group != group || head.epoch.is_empty() || tag.is_empty() { fail Corrupt {} }
     (head,tag.clone())
 }
@@ -168,22 +169,34 @@ priv fn cold_history(mut b: Broker, head: Catalog, vote: Vote) needs { std.sys.F
     }
 }
 
+@derive(Copy)
+pub enum Durability { Object, Quorum }
+
 /// Offline only. Claim a fresh generation for all three empty disks at once.
 /// Never use this to replace an individual voter in a live cluster.
-pub fn provision_s3(root: str, group: str, bucket: str, restore: bool)
-    needs { std.sys.Fs, http.Client, std.sys.Random }
+pub fn provision_s3(root: str, group: str, bucket: str, restore: bool, durability: Durability = .Object)
+    needs { std.sys.Fs, http.Client, std.sys.Random, std.sys.Net }
     fails { std.sys.IoError, http.ClientError, Corrupt, std.json.Bad } {
+    let quorum = durability is .Quorum
     if bucket.is_empty() || !std.sys.Fs.list(root)?.is_empty() { fail Corrupt {} }
     let ports = std.text.split(group,",")
     if ports.len()!=3 { fail Corrupt {} }
     let .Ok(addr) = try std.sys.SocketAddr.parse("127.0.0.1:${ports[0]}") else { fail Corrupt {} }
     let r = config(group,addr)?
+    // A disconnected majority cannot learn of an epoch change. For
+    // this loopback cluster, exclude running and starting voters during
+    // restore. A distributed deployment needs external fencing instead.
+    let guards: Vec<std.os.Fd> = []
+    defer close_subs(move guards)
+    if quorum && restore {
+        for member in r.members { guards.push(std.sys.Net.listen(member, .{})?) }
+    }
     let .Ok(random) = try std.sys.Random.bytes(16) else { fail Corrupt {} }
     let epoch = "${std.bytes.load_u64_le(random,0)}-${std.bytes.load_u64_le(random,8)}"
-    let head = Catalog { version: 2, group: group.clone(), epoch: epoch.clone() }
+    let head = Catalog { version: if quorum { 4 } else { 2 }, group: group.clone(), epoch: epoch.clone() }
     let tag = ""
     if restore {
-        let (old,etag) = catalog(bucket,group,2000)?
+        let (old,etag) = catalog(bucket,group,2000,quorum)?
         let stream = Stream { root: root.clone(), bucket: bucket.clone(), state: Manifest { width: 1, segments: [], tail: [] } }
         let scratch = Broker { stream, records: [], heads: Map.new() }
         cold_history(mut scratch,old,Vote {})?
@@ -195,6 +208,7 @@ pub fn provision_s3(root: str, group: str, bucket: str, restore: bool)
     for i in 0..3 {
         let dir = "$root/${r.members[i].port()}"
         std.sys.Fs.create_dir(dir)?
-        replace_vote(dir, Vote { id: i+1, group: group.clone(), epoch: epoch.clone(), base: head.last })?
+        if quorum { std.sys.Fs.write_durable("$dir/chosen",[],.Stable)? }
+        replace_vote(dir, Vote { id: i+1, group: group.clone(), epoch: epoch.clone(), base: head.last, quorum, tip: if quorum { head.checksum } else { 0 } })?
     }
 }

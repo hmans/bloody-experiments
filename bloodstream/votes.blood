@@ -60,7 +60,7 @@ priv fn read_votes(bytes: [u8]) -> Vote fails { Corrupt, std.json.Bad } {
         if std.hash.crc32c(body) != std.bytes.load_u32_le(header, 20) { fail Corrupt {} }
         let next = std.json.decode_bytes<Vote>(body)?
         if next.promised < vote.promised || next.accepted > next.promised ||
-            (at > 0 && (next.group != vote.group || next.epoch != vote.epoch || next.id != vote.id)) { fail Corrupt {} }
+            (at > 0 && (next.quorum != vote.quorum || next.group != vote.group || next.epoch != vote.epoch || next.id != vote.id)) { fail Corrupt {} }
         vote = next
         at += 28 + size
     }
