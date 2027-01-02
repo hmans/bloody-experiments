@@ -136,7 +136,7 @@ priv fn cold_history(mut b: Broker, head: Catalog, vote: Vote) needs { std.sys.F
             write_entry(b.r.dir,slot,b.r.dir.count,checksum)?
             if slot > vote.base && slot <= vote.base+vote.suffix.len() {
                 let old = vote.suffix[slot-vote.base-1]
-                if old.sequence!=slot || old.subject!="r3.batch" || old.payload!=record.payload { fail Corrupt {} }
+                if old.sequence!=slot || old.subject!="r3.batch" || !same_batch(recovered_batch(old)?,batch) { fail Corrupt {} }
             }
         }
         for i in 0..batch.len() {
@@ -162,7 +162,7 @@ priv fn cold_history(mut b: Broker, head: Catalog, vote: Vote) needs { std.sys.F
         if old.sequence>head.packed { continue }
         if old.sequence==0 || old.subject!="r3.batch" { fail Corrupt {} }
         let (_,_,batch) = load_group(b.r.dir,old.sequence)?
-        if std.json.encode(batch)!=old.payload { fail Corrupt {} }
+        if !same_batch(recovered_batch(old)?,batch) { fail Corrupt {} }
     }
 }
 

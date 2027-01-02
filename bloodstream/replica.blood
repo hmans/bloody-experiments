@@ -2,7 +2,6 @@ namespace bloodstream
 
 // Fixed membership, one open batch. The ballot promises cover all future
 // slots. A slot in the physical stream is one complete client batch.
-@derive(std.Json)
 priv struct Vote {
     quorum: bool = false,
     tip: u32 = 0,
@@ -13,7 +12,7 @@ priv struct Vote {
     accepted: u64 = 0,
     slot: u64 = 0,
     value: Vec<Write> = [],
-    suffix: Vec<Record> = [],
+    suffix: Vec<BinRecord> = [],
     base: u64 = 0,
 }
 
@@ -202,13 +201,13 @@ priv fn peer_request(mut b: Broker, req: Request) -> Response
     }
     if req.op == "beat" { return peer_reply(b, "ok") }
     if b.r.vote.quorum && slots(b.r)-b.r.dir.archived>=ring_size() { return peer_reply(b,"reject") }
-    if req.batch.is_empty() || std.json.encode(req.batch).len() > 900000 { return peer_reply(b, "reject") }
+    if req.batch.is_empty() || (try check_batch(req.batch)) is .Err { return peer_reply(b, "reject") }
     if req.op == "learn" {
         promote(mut b, req.batch,req.checksum,req.location ?? SlotLocation {})?
         // A repairing peer may never have accepted this value.
         persist(mut b,false,req.batch)?
     } else {
-        if b.r.vote.accepted == req.ballot && std.json.encode(b.r.vote.value) != std.json.encode(req.batch) {
+        if b.r.vote.accepted == req.ballot && !same_batch(b.r.vote.value,req.batch) {
             return peer_reply(b, "reject")
         }
         accept_value(mut b, req.batch)?
@@ -286,6 +285,10 @@ priv fn round_trip(mut r: Replica, op: str, batch: Vec<Write>) -> Round
         if reply.members!=peer_group(r) { continue }
         if reply.ballot > r.vote.promised || reply.slot > slots(r) + 1 { stale = true }
         if reply.status != "ok" || reply.ballot != r.vote.promised || reply.slot != slots(r) + 1 { continue }
+        // An inherited accept will be persisted locally before the next
+        // phase-two reply. Apply the journal bounds before counting it.
+        if op=="prepare" && (reply.actual>reply.ballot ||
+            (reply.actual==0)!=reply.value.is_empty() || (try check_batch(reply.value)) is .Err) { continue }
         quorum = true
         // The intersecting acceptor may know of a newer publication.
         // Transfer its space credit before re-proposing a full-ring accept.
@@ -433,7 +436,7 @@ priv fn parallel_vote(mut b: Broker, batch: Vec<Write>) -> bool
 }
 
 priv fn verify_open(vote: Vote, last: u64) fails { Corrupt } {
-    if vote.slot > last + 1 || vote.accepted > vote.promised { fail Corrupt {} }
+    if last==std.u64.MAX || vote.slot > last + 1 || vote.accepted > vote.promised { fail Corrupt {} }
     if (vote.accepted == 0) != vote.value.is_empty() || (vote.slot == 0) != vote.value.is_empty() {
         fail Corrupt {}
     }

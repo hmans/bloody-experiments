@@ -12,20 +12,11 @@ priv struct VoteDelta {
 }
 
 priv fn journal_frame(magic: str, data: str, offset: u64) -> std.bytes.Bytes {
-    let body = std.bytes.of_str(data)
-    let out = std.bytes.Bytes.new()
-    out.push_str(magic)
-    out.push_u64_le(offset)
-    out.push_u64_le(body.len())
-    out.push_u32_le(std.hash.crc32c(body))
-    let check = std.hash.crc32c(out.view_of())
-    out.push_u32_le(check)
-    out.push_bytes(body)
-    out
+    bin_frame(magic,offset,std.bytes.of_str(data))
 }
 
 priv fn replace_vote(root: str, vote: Vote) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let frame = journal_frame("R3V3",std.json.encode(vote),0)
+    let frame = bin_frame("R3VB",0,packed_vote(vote).view_of())
     if frame.len()>8388608 { fail wire_error() }
     std.sys.Fs.write_durable("$root/r3.json", frame.view_of(), .Stable)?
 }
@@ -52,7 +43,7 @@ priv fn persist(mut b: Broker, accept: bool = false, learn: Vec<Write> = [])
     let delta = VoteDelta { promised: b.r.vote.promised, through: slots(b.r),
         tip: b.r.vote.tip, learn: learn.clone() }
     if accept { delta.accept = b.r.vote.value.clone() }
-    let frame = journal_frame("R3D3",std.json.encode(delta),offset)
+    let frame = delta_frame(delta,offset)
     // Stagger the expensive replacements across otherwise identical voters.
     let phase = b.r.vote.id - 1
     if offset + frame.len() > 8388608 - phase*524288 || b.r.transitions >= 256 - phase*16 {
@@ -71,16 +62,19 @@ priv fn persist(mut b: Broker, accept: bool = false, learn: Vec<Write> = [])
 
 priv fn advance_vote(mut v: Vote, delta: VoteDelta) fails { Corrupt } {
     let prior = v.base + v.suffix.len()
-    if delta.promised < v.promised || delta.promised == 0 || delta.through < prior ||
+    // A standalone legacy snapshot can refer to an external prefix.
+    // Once deltas follow, the snapshot must account for the full prefix.
+    if v.slot!=0 && v.slot!=prior+1 { fail Corrupt {} }
+    if delta.through==std.u64.MAX || delta.promised < v.promised || delta.promised == 0 || delta.through < prior ||
         (!delta.learn.is_empty() && (!delta.accept.is_empty() || delta.through == prior)) { fail Corrupt {} }
     let certified = if delta.learn.is_empty() { delta.through } else { delta.through-1 }
     if certified > prior {
         if certified != prior+1 || v.slot != certified || v.accepted == 0 ||
             v.accepted != v.promised || v.value.is_empty() { fail Corrupt {} }
-        v.suffix.push(Record { sequence: certified, subject: "r3.batch", payload: std.json.encode(v.value) })
+        v.suffix.push(BinRecord { sequence: certified, subject: "r3.batch", payload: packed_batch(v.value) })
     }
     if !delta.learn.is_empty() {
-        v.suffix.push(Record { sequence: delta.through, subject: "r3.batch", payload: std.json.encode(delta.learn) })
+        v.suffix.push(BinRecord { sequence: delta.through, subject: "r3.batch", payload: packed_batch(delta.learn) })
     }
     if delta.through > prior {
         v.slot = 0
@@ -89,7 +83,7 @@ priv fn advance_vote(mut v: Vote, delta: VoteDelta) fails { Corrupt } {
     }
     v.promised = delta.promised
     if !delta.accept.is_empty() {
-        if v.accepted == v.promised && std.json.encode(v.value) != std.json.encode(delta.accept) { fail Corrupt {} }
+        if v.accepted == v.promised && !same_batch(v.value,delta.accept) { fail Corrupt {} }
         v.slot = delta.through+1
         v.accepted = v.promised
         v.value = delta.accept.clone()
@@ -102,38 +96,44 @@ priv fn read_votes(bytes: [u8]) -> (Vote,u32) fails { Corrupt, std.json.Bad } {
     if bytes.len() > 0 && bytes[0] == 123 {
         let env = std.json.decode_bytes<Envelope>(bytes)?
         if crc(env.data) != env.checksum { fail Corrupt {} }
-        let old = std.json.decode<Vote>(env.data)?
+        let old = snapshot_body(std.bytes.of_str(env.data),false)?
+        check_snapshot(old)?
         return (old.clone(),old.tip)
     }
     let at: u64 = 0
     let vote = Vote {}
     let tip: u32 = 0
-    let legacy = false
+    let version: u8 = 0
     let count: u64 = 0
     while bytes.len() - at >= 28 {
         let header = bytes[at..at + 24]
         if std.hash.crc32c(header) != std.bytes.load_u32_le(bytes, at + 24) ||
             header[0] != 82 || header[1] != 51 ||
             std.bytes.load_u64_le(header, 4) != at { fail Corrupt {} }
-        if at==0 { legacy = header[3]==50 }
+        if at==0 {
+            version = header[3]
+            if version!=50 && version!=51 && version!=66 { fail Corrupt {} }
+        }
+        let legacy = version==50
         let snapshot = legacy || at==0
         if header[2] != (if snapshot { 86 } else { 68 }) ||
-            header[3] != (if legacy { 50 } else { 51 }) { fail Corrupt {} }
+            header[3] != version { fail Corrupt {} }
         let size = std.bytes.load_u64_le(header, 12)
         if size == 0 || size > 8388608-at-28 { fail Corrupt {} }
         if size > bytes.len() - at - 28 { break }
         let body = bytes[at + 28..at + 28 + size]
         if std.hash.crc32c(body) != std.bytes.load_u32_le(header, 20) { fail Corrupt {} }
         if snapshot {
-            let next = std.json.decode_bytes<Vote>(body)?
-            if next.promised < vote.promised || next.accepted > next.promised ||
+            let next = snapshot_body(body,version==66)?
+            check_snapshot(next)?
+            if next.promised < vote.promised ||
                 (at > 0 && (next.quorum != vote.quorum || next.group != vote.group || next.epoch != vote.epoch || next.id != vote.id)) { fail Corrupt {} }
             tip = next.tip
             vote = next
         } else {
             count += 1
             if count>256 { fail Corrupt {} }
-            let delta = std.json.decode_bytes<VoteDelta>(body)?
+            let delta = delta_body(body,version==66)?
             advance_vote(mut vote,delta)?
             tip = delta.tip
         }
@@ -141,4 +141,13 @@ priv fn read_votes(bytes: [u8]) -> (Vote,u32) fails { Corrupt, std.json.Bad } {
     }
     if at == 0 { fail Corrupt {} }
     (vote,tip)
+}
+
+priv fn check_snapshot(v: Vote) fails { Corrupt } {
+    if v.base>=std.u64.MAX-v.suffix.len() || v.accepted>v.promised ||
+        (v.accepted==0)!=v.value.is_empty() || (v.slot==0)!=v.value.is_empty() { fail Corrupt {} }
+    for i in 0..v.suffix.len() {
+        if v.suffix[i].sequence!=v.base+i+1 { fail Corrupt {} }
+        let _ = recovered_batch(v.suffix[i])?
+    }
 }

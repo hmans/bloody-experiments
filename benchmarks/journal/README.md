@@ -18,6 +18,11 @@ at `1d87281`.
 
 ## Reproduce
 
+Use a clone with the #15 merge commit `b0a95f7` available locally. The
+build stages that commit's Blood packages and fixture server with
+`git archive` to preserve the measured JSON implementation. For current
+production results see [R3 cluster recovery](../../docs/BINARY-VOTES.md).
+
 Run at repository root on Apple silicon with Xcode command line tools, Python 3,
 Go 1.27.4 and Rust 1.99.0 (including Cargo). Install the pinned Blood toolchain
 and leave the heavy checks and measurements local.
@@ -38,7 +43,7 @@ Darwin arm64 ABI. Do not run these experimental writers on real journals.
 
 ## What runs
 
-The [production implementation](../../bloodstream/votes.blood) stores one
+The [#15 implementation](https://github.com/hmans/bloody-experiments/blob/b0a95f7/bloodstream/votes.blood) stores one
 R3V3 snapshot and up to 256 R3D3 transitions for voter 1, all within 8 MiB.
 The Blood driver runs inside a temporary copy of the package so it can call
 private functions. The build extracts `persist` from the current checkout,

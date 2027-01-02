@@ -124,8 +124,8 @@ priv fn recover_local(mut b: Broker, vote: Vote)
         if item.sequence!=vote.base+i+1 || item.subject!="r3.batch" { fail Corrupt {} }
         if item.sequence<=last {
             let (_,_,batch) = load_group(b.r.dir,item.sequence)?
-            if std.json.encode(batch)!=item.payload { fail Corrupt {} }
-        } else { import_record(mut b,item)? }
+            if !same_batch(batch,recovered_batch(item)?) { fail Corrupt {} }
+        } else { local_group(mut b,recovered_batch(item)?,true)? }
     }
     verify_open(vote,slots(b.r))?
     if migrating || last<slots(b.r) {

@@ -52,9 +52,8 @@ priv fn recover_ring(mut b: Broker, vote: Vote, tip: u32)
     // cold_history has checked any overlap with the published prefix.
     for record in vote.suffix {
         if record.sequence<=last { continue }
-        if record.sequence!=slots(b.r)+1 || record.payload.len()>900000 { fail Corrupt {} }
-        let batch = std.json.decode<Vec<Write>>(record.payload)?
-        if batch.is_empty() { fail Corrupt {} }
+        if record.sequence!=slots(b.r)+1 { fail Corrupt {} }
+        let batch = recovered_batch(record)?
         let check = save_chosen(b.r.dir,record.sequence,batch)?
         index_chosen(mut b,batch,check,SlotLocation {})?
     }

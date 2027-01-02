@@ -69,7 +69,7 @@ bin/bloodstream-server verify-local DIRECTORY PORT A,B,C
    before admitting writes.
 5. For rollback **before the new group starts**, stop all tools and restore
    the complete offline backup of all three directories with the old
-   binaries. Older builds reject the new manifest. Never mix snapshots or
+   binaries. Older builds can reject the manifest or the binary journal. Never mix snapshots or
    restore one voter in isolation. After the new group resumes, rolling back
    can lose commits or ballot promises. Fix forward and preserve the disks.
 

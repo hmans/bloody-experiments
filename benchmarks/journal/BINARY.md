@@ -37,8 +37,8 @@ per binary path on one busy Mac.
 
 ## What changed
 
-This is a local benchmark in a disposable directory. The product still reads
-and writes its original format. The experiment keeps the R3 vote and
+This is a local benchmark in a disposable directory. The product at #15 used JSON. See the
+[production follow-up](../../docs/BINARY-VOTES.md) for the R3 rollout. The experiment keeps the R3 vote and
 durability rules but uses a separate file, `r3.bin`. It changes **both**
 the journal codec and the recovered representation of a certified batch.
 Each implementation decodes all writes into owned fields, then builds
