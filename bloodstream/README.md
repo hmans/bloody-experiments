@@ -145,8 +145,9 @@ a server or uses host sockets.
   32-slot contact limit, a disk cut between a promise write and sync,
   a first campaign against a higher promise and a healthy pair with
   an advanced follower that answers only status probes.
-  A positive control removes the last acknowledged group from one in-memory
-  broker and checks that the same convergence predicate rejects it.
+  One cut leaves a full zero-filled frame and must stop recovery. Another
+  preserves a recoverable journal. A positive control shortens one broker's
+  visible prefix and checks that the convergence predicate rejects it.
 
 The scheduler serializes broker turns. It does not model concurrent handlers,
 host TCP timing, external client reply delivery, real disks or S3 fencing.
