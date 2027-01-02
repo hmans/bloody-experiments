@@ -11,7 +11,7 @@ from s3_link import serve
 from s3_publish import online, publish_batches, s
 
 
-def lag(acks, swaps, end):
+def lag(acks, swaps, end, size=65536):
     # A later ACK certifies the whole prefix. Count only acknowledged
     # groups. Use actual catalog application times, including lost replies.
     peak = backlog = last = 0
@@ -28,7 +28,7 @@ def lag(acks, swaps, end):
     archived = sum(stamp <= end for stamp in swaps.values())
 
     def row(groups, seconds):
-        return dict(events=groups*5, payload_bytes=groups*5*65536,
+        return dict(events=groups*5, payload_bytes=groups*5*size,
                     oldest_ms=round(seconds*1000, 2))
 
     return dict(peak=row(peak, age), end=row(last-archived,
