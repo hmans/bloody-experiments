@@ -82,13 +82,23 @@ priv fn dispatch(mut b: Broker, req: Request) -> Response
 
 /// One directory and one stream per process. Serialize compare-and-append and
 /// replay so that a new connection can resolve an interrupted acknowledgement.
-pub fn serve(root: str, addr: std.sys.SocketAddr, bucket: str, group: str = "")
-    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads, std.sys.Poll, std.sys.Process, http.Client }
+pub fn serve(root: str, addr: std.sys.SocketAddr, bucket: str, group: str = "", compacting: bool = false)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads, std.sys.Poll, std.sys.Process, http.Client, std.tasks.Tasks }
     fails { std.sys.IoError, http.ClientError, InvalidSubject, Corrupt, std.json.Bad } {
-    provide { SocketPeers } { run_server(root, addr, bucket, group)? }
+    let jobs = std.sync.Channel.new<Source>(1)
+    defer std.sync.Channel.release(move jobs)
+    provide { SocketPeers } {
+        if compacting {
+            scope {
+                let worker = fork { work(jobs) }
+                defer { jobs.close(); std.tasks.Task.join_ok(move worker) }
+                run_server(root,addr,bucket,group,true,jobs)?
+            }
+        } else { run_server(root,addr,bucket,group,false,jobs)? }
+    }
 }
 
-priv fn run_server(root: str, addr: std.sys.SocketAddr, bucket: str, group: str)
+priv fn run_server(root: str, addr: std.sys.SocketAddr, bucket: str, group: str, compacting: bool, queue: std.sync.Channel<Source>)
     needs { Peers, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads, std.sys.Poll, std.sys.Process, http.Client }
     fails { std.sys.IoError, http.ClientError, InvalidSubject, Corrupt, std.json.Bad } {
     let .Some(lock) = std.sys.Fs.try_lock_path("$root/writer.lock")? else { fail wire_error() }
@@ -102,6 +112,7 @@ priv fn run_server(root: str, addr: std.sys.SocketAddr, bucket: str, group: str)
         recover_files(root, bucket)?
     } else if clustered { fail Corrupt {} } else { create(root, bucket, 64)? }
     let broker = if clustered { restore_r3(move stream, addr, group)? } else { open_broker(move stream)? }
+    let next_job: u64 = 0
     let listener = std.sys.Net.listen(addr, .{})?
     defer std.sys.Net.close_quiet(move listener)
     let inbox = std.sync.Channel.new<bloodflow.Incoming>(128)
@@ -128,6 +139,12 @@ priv fn run_server(root: str, addr: std.sys.SocketAddr, bucket: str, group: str)
         if !clients.is_empty() && (clients.len() >= 128 || pending.bytes >= 262144 ||
             std.sys.Clock.now() >= pending.until) {
             finish_group(mut broker, mut subs, mut clients, mut pending)?
+        }
+        if compacting && broker.r.leader && std.sys.Clock.now()>=next_job {
+            let _ = queue.try_send(Source { committed: slots(broker.r),
+                group: group.clone(), epoch: broker.r.vote.epoch.clone(),
+                bucket: bucket.clone(), path: broker.r.dir.path.clone() })
+            next_job = std.sys.Clock.now()+50000000
         }
         let active = false
         if clustered && clients.is_empty() {

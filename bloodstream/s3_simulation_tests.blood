@@ -426,3 +426,78 @@ test "S3 lost pack publication reply retains sources and trusts only checked dir
         assert unchanged.epoch==head.epoch
     }
 }
+
+test "S3 online pack retries lost CAS and refuses cleanup over a damaged body" {
+    provide { MemoryS3, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, MemoryPeers } {
+        std.sim.Env.seed(5)
+        let group = "1111,1112,1113"
+        let url = "http://sim"
+        std.sys.Fs.create_dir("/cluster")?
+        provision_s3("/cluster",group,url,false)?
+        let s = Schedule {}
+        open_voters(mut s)?
+        std.sim.Env.advance_ns(1000000000)
+        let log = Ledger {}
+        for id in 1..=65 {
+            assert turn(mut s,0,id)?
+            log.ack.push(id)
+            log.published.push(id)
+        }
+        let src = Source { group, bucket: url.clone(), committed: 65,
+            epoch: s.nodes[0].r.vote.epoch.clone(), path: s.nodes[0].r.dir.path.clone() }
+        let bucket = Bucket {}
+        StorageLab.exchange(mut bucket)
+        bucket.head = true
+        bucket.fault = .Lost
+        StorageLab.exchange(mut bucket)
+        let lost: Option<u64> = try compact(src)
+        assert lost is .None
+        let (head,_) = catalog(url,src.group)?
+        assert head.packed==64 && head.cleaning
+        let idx = packed_index(url,64,head.directory)?
+        let key = pack_url(url,64,std.bytes.load_u32_le(idx,16))
+        let first = slot_url(url,1,std.bytes.load_u32_le(idx,32))
+        StorageLab.exchange(mut bucket)
+        let data = bucket.objects.get(key)?.clone()
+        let original = bucket.objects.get(first)?.clone()
+        data.bytes[0] ^= 1
+        bucket.objects.insert(key.clone(),data.clone())
+        StorageLab.exchange(mut bucket)
+        let refused: Option<u64> = try compact(src)
+        assert refused is .None
+        StorageLab.exchange(mut bucket)
+        assert bucket.objects.get(first)?.bytes==original.bytes
+        data.bytes[0] ^= 1
+        bucket.objects.insert(key,data)
+        // Deliver the final cleanup CAS between the append's catalog GET
+        // and PUT. The append must retain the new metadata and retry.
+        bucket.head = true
+        bucket.fault = .Delay
+        StorageLab.exchange(mut bucket)
+        let delayed: Option<u64> = try compact(src)
+        assert delayed is .None
+        StorageLab.exchange(mut bucket)
+        assert bucket.delayed.len()==1
+        bucket.race = true
+        StorageLab.exchange(mut bucket)
+        assert turn(mut s,0,66)?
+        log.ack.push(66)
+        log.published.push(66)
+        let (after,_) = catalog(url,src.group)?
+        assert !after.cleaning && after.last==66 && after.packed==64
+        assert intact(s.nodes[0],log)
+        // A delayed conditional creation after DELETE can strand a redundant
+        // loose copy. It cannot change the directory or the committed prefix.
+        StorageLab.exchange(mut bucket)
+        let req = http.ClientRequest.put(first).with_header("If-None-Match","*")?
+        assert put(mut bucket,req.with_bytes_body(original.bytes))==200
+        StorageLab.exchange(mut bucket)
+        let boot = Schedule {}
+        open_voters(mut boot)?
+        assert intact(boot.nodes[0],log)
+        std.sys.Fs.create_dir("/restore")?
+        provision_s3("/restore",src.group,url,true)?
+        let fenced: Option<u64> = try compact(src)
+        assert fenced is .None
+    }
+}

@@ -4,6 +4,8 @@ namespace bloodstream
 // Restored entries count records AFTER the slot, live entries store its
 // inclusive end. This permits one reverse traversal without buffering slots.
 priv struct Directory {
+    group: str = "",
+    epoch: str = "",
     path: str = "",
     bucket: str = "",
     slots: u64 = 0,
@@ -87,9 +89,14 @@ priv struct Window {
     start: u64 = 0,
 }
 
-priv fn read_slot(d: Directory, slot: u64, loc: SlotLocation, mut window: Window, until: u64) -> (Record,u32)
+priv fn read_slot(d: Directory, slot: u64, initial: SlotLocation, mut window: Window, until: u64, timeout: u64 = 100) -> (Record,u32)
     needs { http.Client, std.sys.Fs } fails { http.ClientError, Corrupt, std.sys.IoError } {
-    if loc.pack==0 { return cold_slot(d.bucket,slot,loc.checksum)? }
+    let loc = initial
+    if loc.pack==0 {
+        let loose: Option<(Record,u32)> = try cold_slot(d.bucket,slot,loc.checksum,timeout)
+        if loose is .Some(value) { return value }
+        loc = relocated(d,slot,loc.checksum)?
+    }
     let offset = loc.offset.to_u64()
     let end = offset+loc.length.to_u64()
     if loc.length==0 || end>2097152 { fail Corrupt {} }
@@ -97,7 +104,7 @@ priv fn read_slot(d: Directory, slot: u64, loc: SlotLocation, mut window: Window
         let length = loc.length.to_u64()
         let next = slot
         let seq = loc.end
-        while next<loc.pack && seq<until && length<=65536 && loc.length<=1024 {
+        while next<d.slots && next<loc.pack && seq<until && length<=65536 && loc.length<=1024 {
             next += 1
             let item = entry(d,next)?
             if item.pack!=loc.pack || item.offset.to_u64()!=offset+length || item.length>1024 { break }
@@ -173,4 +180,63 @@ priv fn stage_client(mut pending: Group, b: Broker, req: Request, bytes: u64)
         return
     }
     stage(mut pending,b.heads,base,req,bytes)
+}
+
+// A voter can sleep through publication and deletion. Use a sparse
+// hint, then check the slot against the original local checksum.
+// Cache the directory but preserve end positions relative to the tip.
+priv fn relocated(d: Directory, slot: u64, check: u32) -> SlotLocation
+    needs { std.sys.Fs, http.Client } fails { std.sys.IoError, http.ClientError, Corrupt } {
+    let result: Option<(Catalog,str)> = try catalog(d.bucket,d.group,2000)
+    let .Some((head,_)) = result else { fail Corrupt {} }
+    if head.epoch!=d.epoch || slot>head.packed { fail Corrupt {} }
+    let last = head.packed
+    let digest = head.directory
+    let anchor = slot+(16-slot%16)%16
+    // The newest directory may still be installing its hints. If it
+    // spans the anchor, it is itself a valid starting point.
+    if anchor<last {
+        let need = true
+        if head.cleaning && last-anchor<64 {
+            let current = packed_index(d.bucket,last,digest)?
+            need = last-std.bytes.load_u32_le(current,20).to_u64()>=anchor
+        }
+        if need {
+            let hint = cold_get(hint_url(d.bucket,anchor),2000)?
+            if hint.bytes().len()!=12 { fail Corrupt {} }
+            last = std.bytes.load_u64_le(hint.bytes(),0)
+            digest = std.bytes.load_u32_le(hint.bytes(),8)
+            if last<anchor || last>head.packed || last-anchor>=64 { fail Corrupt {} }
+        }
+    }
+    for _ in 0..16 {
+        let raw = packed_index(d.bucket,last,digest)?
+        let n = std.bytes.load_u32_le(raw,20).to_u64()
+        if slot<=last-n {
+            digest = std.bytes.load_u32_le(raw,8)
+            last -= n
+            continue
+        }
+        let found = SlotLocation {}
+        let offset: u64 = 0
+        for i in 0..n {
+            let at = last-n+1+i
+            let loc = SlotLocation { pack: last, digest: std.bytes.load_u32_le(raw,16),
+                checksum: std.bytes.load_u32_le(raw,32+i*12), offset: offset.to_u32(),
+                length: std.bytes.load_u32_le(raw,24+i*12) }
+            offset += loc.length.to_u64()
+            if loc.length==0 || offset>2097152 { fail Corrupt {} }
+            if at<=d.slots {
+                let old = entry(d,at)?
+                if old.checksum!=loc.checksum { fail Corrupt {} }
+                loc.end = old.end
+                let stored = if at<=d.restored { d.origin-old.end } else { old.end }
+                write_entry(d,at,stored,loc.checksum,loc)?
+            }
+            if at==slot { found = loc }
+        }
+        if found.checksum!=check { fail Corrupt {} }
+        return found
+    }
+    fail Corrupt {}
 }

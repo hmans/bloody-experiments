@@ -1,0 +1,106 @@
+namespace bloodstream
+
+// One published directory is the entire durable deletion queue. Another
+// pack cannot displace it until every DELETE has succeeded.
+priv fn packed_index(bucket: str, last: u64, digest: u32) -> Vec<u8>
+    needs { http.Client } fails { http.ClientError, Corrupt } {
+    let resp = cold_get(directory_url(bucket,last,digest),2000)?
+    let raw = resp.bytes()
+    if raw.len()<36 || std.hash.crc32c(raw)!=digest || std.bytes.load_u64_le(raw,0)!=last { fail Corrupt {} }
+    let n = std.bytes.load_u32_le(raw,20).to_u64()
+    if n==0 || n>1024 || n>last || raw.len()<=24+n*12 { fail Corrupt {} }
+    resp.body
+}
+
+// Every sixteenth slot points to the immutable directory containing it.
+// Install hints only for published packs, before removing any members.
+priv fn hint_url(bucket: str, slot: u64) -> str {
+    "$bucket/packs/$slot.ref"
+}
+
+priv fn clean_pack(bucket: str, head: Catalog) needs { http.Client } fails { http.ClientError, Corrupt } {
+    let raw = packed_index(bucket,head.packed,head.directory)?
+    let n = std.bytes.load_u32_le(raw,20).to_u64()
+    if n>64 { fail Corrupt {} }
+    let body = std.bytes.load_u32_le(raw,16)
+    let size: u64 = 0
+    for i in 0..n { size += std.bytes.load_u32_le(raw,24+i*12).to_u64() }
+    let resp = cold_get(pack_url(bucket,head.packed,body),2000)?
+    if resp.bytes().len()!=size || std.hash.crc32c(resp.bytes())!=body { fail Corrupt {} }
+    let hint = std.bytes.Bytes.new()
+    hint.push_u64_le(head.packed)
+    hint.push_u32_le(head.directory)
+    for slot in head.packed-n+1..=head.packed {
+        if slot%16==0 { immutable(hint_url(bucket,slot),hint.view_of())? }
+    }
+    for i in 0..n {
+        let url = slot_url(bucket,head.packed-n+i+1,std.bytes.load_u32_le(raw,32+i*12))
+        let deleted = http.Client.execute(http.ClientRequest.delete(url).with_timeout(.{ total_ms: 2000 }))?
+        if deleted.status!=404 { let _ = deleted.filter_status_ok()? }
+    }
+}
+
+priv struct Source {
+    committed: u64,
+    group: str,
+    epoch: str,
+    bucket: str,
+    path: str,
+}
+
+// Only read completed rows from the local disposable index. They belong
+// to the same committed prefix for the entire lifetime of this voter.
+// Return the next eligible slot count, or zero to resume cleanup now.
+priv fn compact(src: Source) -> u64
+    needs { std.sys.Fs, http.Client } fails { std.sys.IoError, http.ClientError, Corrupt, std.json.Bad } {
+    let (head,_) = catalog(src.bucket,src.group,2000)?
+    if head.epoch!=src.epoch { fail Corrupt {} }
+    let base = head.packed
+    let digest = head.directory
+    let cleaning = head.cleaning
+    if cleaning {
+        clean_pack(src.bucket,head)?
+    } else {
+        // Keep the tip loose, including for interrupted proposal recovery.
+        if src.committed<=base+64 || head.last<=base+64 { return base+65 }
+        let d = Directory { path: src.path.clone() }
+        let boundary = entry(d,base)?.checksum
+        let link = boundary
+        let p = Pack {}
+        for i in 1..=64 {
+            let check = entry(d,base+i)?.checksum
+            let resp = cold_get(slot_url(src.bucket,base+i,check),2000)?
+            if !add_member(mut p,resp,base+i,check,link)? { break }
+            link = check
+        }
+        seal_pack(src.bucket,mut head,p,boundary)?
+    }
+    for _ in 0..4 {
+        let (fresh,tag) = catalog(src.bucket,src.group,2000)?
+        if fresh.epoch!=src.epoch || fresh.packed!=base || fresh.directory!=digest ||
+            fresh.cleaning!=cleaning || fresh.last<head.last { fail Corrupt {} }
+        fresh.version = 3
+        fresh.packed = head.packed
+        fresh.directory = head.directory
+        fresh.cleaning = !cleaning
+        if swap_catalog(src.bucket,fresh,tag)? {
+            if cleaning { return base+65 }
+            return 0
+        }
+    }
+    fail Corrupt {}
+}
+
+priv fn work(inbox: std.sync.Channel<Source>) needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    let threshold: u64 = 0
+    loop {
+        let .Ok(src) = try inbox.recv() else { return }
+        if src.committed<threshold { continue }
+        let result: Option<u64> = try compact(src)
+        let .Some(next) = result else {
+            std.sys.Clock.sleep(.{ ns: 250000000 })
+            continue
+        }
+        threshold = next
+    }
+}

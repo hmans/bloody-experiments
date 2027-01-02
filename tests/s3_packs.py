@@ -176,7 +176,7 @@ def command(op):
     proc = subprocess.Popen([BLOODSTREAM, op, root, group, url])
     peak = wait(proc)
     if op=='restore-s3':
-        assert stats['range']==0 and stats['get']==1+sum(k.endswith('.idx') for k in tags)
+        assert stats['range']==0 and stats['get']==1+sum(k.endswith('.idx') or k.startswith('_slots_') for k in tags)
     phase(op, start, 'peak MiB', peak)
     assert proc.returncode == 0 and peak < 64
 
