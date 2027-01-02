@@ -12,9 +12,9 @@ BINARY = ".context/stonehistory"
 COUNT = 1_000_000
 
 
-def percentiles(raw):
+def percentiles(raw, precision=3):
     times = sorted(json.loads(raw))
-    return " ".join(f"{times[math.ceil(p * len(times)) - 1] / 1e6:.3f}" for p in (0.50, 0.99))
+    return " ".join(f"{times[math.ceil(p * len(times)) - 1] / 1e6:.{precision}f}" for p in (0.50, 0.99))
 
 
 def report(line):
@@ -23,10 +23,17 @@ def report(line):
         _, slow, writers, limit, elapsed, groups, syncs, samples = line.split(maxsplit=7)
         rate = len(json.loads(samples)) * 1e9 / int(elapsed)
         print(f"slow={slow} writers={writers} limit={limit} {rate:.1f}/s "
-              f"p50/p99 ms {percentiles(samples)} groups={groups} syncs={syncs}", flush=True)
+              f"p50/p99 ms {percentiles(samples)} max ms {max(json.loads(samples))/1e6:.3f} groups={groups} syncs={syncs}", flush=True)
     elif fields[0] == "sample":
         print("load p50/p99 ms", percentiles(line.split(maxsplit=2)[2]))
-    elif fields[0] == "verified":
+    elif fields[0] == "pauses":
+        samples = line.split(maxsplit=1)[1]
+        print(f"checkpoint pauses {len(json.loads(samples))} p50/p99 ms {percentiles(samples)} "
+              f"max ms {max(json.loads(samples))/1e6:.3f}", flush=True)
+    elif fields[0] == "read":
+        _, kind, mode, samples = line.split(maxsplit=3)
+        print(f"{kind} {mode} n={len(json.loads(samples))} p50/p99 ms {percentiles(samples, 6)}", flush=True)
+    elif fields[0] in ("verified", "restored", "publications"):
         print(line.strip())
     else:
         print(fields[0], f"{int(fields[1]) / 1e9:.3f}s", flush=True)

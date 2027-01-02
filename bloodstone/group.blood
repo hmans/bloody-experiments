@@ -25,7 +25,7 @@ pub fn commit_group(mut db: Store, requests: Vec<Request>) -> Vec<Outcome>
     let offset = db.end.offset
     let results: Vec<Outcome> = []
     for q in requests { results.push(attempt(mut db,q)?) }
-    flush(mut db,offset)?
+    flush(mut db,offset) { _ => }?
     results
 }
 
@@ -125,6 +125,14 @@ priv fn deliver(move replies: Vec<Reply>, ok: bool) {
 /// The hook runs once per real sync, for latency injection and instrumentation.
 pub fn serve(mut db: Store, move queue: Queue, limit: u64, before_sync: () -> () from { before_sync }) -> Stats
     needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    serve_observed(mut db,move queue,limit,{ => before_sync() },{ _ => })?
+}
+
+/// Instrument automatic publication independently of journal sync time.
+/// The observer sees true before staging and false after a nonfatal return.
+pub fn serve_observed(mut db: Store, move queue: Queue, limit: u64,
+    before_sync: () -> () from { before_sync }, publishing: bool -> () from { publishing }) -> Stats
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     defer shutdown(move queue)
     if limit==0 || limit>64 { fail Error.Limit }
     // A channel with no sinks ever minted would stay open forever.
@@ -149,7 +157,7 @@ pub fn serve(mut db: Store, move queue: Queue, limit: u64, before_sync: () -> ()
         }
         if db.end.offset!=offset {
             before_sync()
-            flush(mut db,offset)?
+            flush(mut db,offset) { active => publishing(active) }?
             stats.syncs += 1
         }
         stats.groups += 1

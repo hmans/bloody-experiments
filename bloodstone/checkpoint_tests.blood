@@ -184,7 +184,7 @@ test "stone interrupted rename preserves a recoverable checkpoint" {
                 checkpoint(mut db)?
                 let _ = commit(mut db,sample(1))?
                 let path = "/db/bloodstone.idx"
-                write_cache(db,"$path.next")?
+                stage_cache(db,"$path.next",cache_header(db)?)?
                 if renamed { std.sys.Fs.rename("$path.next",path)? }
                 // Crash before the directory sync in either case.
             }

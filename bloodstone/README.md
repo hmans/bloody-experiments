@@ -118,7 +118,7 @@ accidental damage. The format cannot distinguish suffix loss from an
 earlier valid end, authenticate records or repair media damage. A torn
 sector with invalid checksums can require manual recovery.
 
-A detected I/O or frame integrity failure blocks further use of the handle.
+A detected journal I/O or frame integrity failure blocks further use of the handle.
 Treat failed writes and syncs as **outcome unknown**. On a healthy filesystem
 after a process crash, reopen and retry the original key. A complete
 unacknowledged frame may survive. Durability assumes the storage stack
@@ -144,7 +144,7 @@ the lifetime of the handle. Failure poisons the handle. An interrupted
 publication can leave an older checkpoint or an ignored temporary file.
 The journal format and commit acknowledgement rules are unchanged.
 
-Publication is explicit. No background task checkpoints the log. A store
+Publication runs synchronously on the owner. A store
 grown from empty promotes its small filters on the first checkpoint at
 or above 2 GiB. This one-time rebuild checks the entire log under the
 writer lock with tail repair disabled. Later checkpoints stream the
@@ -157,7 +157,7 @@ of new frames to scan at startup.
   prefix**. `restored_position(db)` returns the last position restored from
   cache, or zero after a full rebuild. Both opens take the exclusive lock.
   Neither will create a missing journal beside an existing checkpoint.
-- Fast open checks the BSC1 layout, size, offset bounds, device and inode,
+- Fast open checks the BSC1 or BSC2 layout, size, offset bounds, device and inode,
   and a CRC32C over the header and both indexes. It checks change and
   modification timestamps for a same-length journal. It validates the
   first and last checkpointed BST1 frames, matches their XXH64 fingerprints
@@ -177,7 +177,71 @@ After replacing or restoring a log, discard both sidecar files while the
 store is stopped, then perform a full open before using checkpoints again.
 This does not replace the storage-error recovery procedure above.
 
+### Automatic publication and failure handling
+
+Call `automatic_checkpoints(mut db)` once per handle to enable publication
+after 65,536 new events or 256 MiB of new journal data, whichever comes
+first. Pass custom event and byte thresholds as the second and third
+arguments. Zero disables one threshold. Passing two zeros disables both.
+The default for a newly opened handle is off. A fast reopen counts the
+uncheckpointed suffix. Full open has no trusted checkpoint and starts
+counting at position zero.
+
+All three write paths check the thresholds after a successful stable
+journal sync and before returning receipts. No group splits, timer or
+background task are involved. A duplicate-only or rejected group does
+not trigger maintenance. A checkpoint pauses the owner, so callers may
+also wait for work triggered by another group. `automatic_count(db)`
+counts successful automatic publications on this handle. Manual and
+automatic publication both reset the thresholds.
+
+- **Temporary cache resource failure.** After a successful journal sync,
+  out-of-space, permission or path conflicts confined to staging
+  `bloodstone.idx.next` can leave the journal and prior checkpoint
+  intact. The owner returns the durable receipts, cleans up a partial
+  temporary file where possible and pauses automatic publication.
+  `checkpoint_deferred(db)` reports the I/O kind. Fix the resource
+  problem and call `checkpoint(mut db)` to catch up, or reconfigure
+  automatic checkpoints to retry on a subsequent write. A restart can
+  recover from the older checkpoint plus the longer suffix.
+- **Other failures.** Journal or integrity errors, ambiguous staging
+  errors such as EIO, rename failures and directory sync failures poison
+  the owner. Even if the journal sync succeeded, the current group gets
+  no receipts. Direct calls fail, `serve` returns the error, and waiting
+  producers get `Error.Closed`. The transactions may already be durable.
+  Discard the handle and follow the storage recovery instructions above
+  before retrying the same keys. Manual checkpoint errors remain fatal.
+
+### Aggregate lookup pages
+
+Call `build_lookup(mut db)` on the exclusive owner to scan the current
+journal once and publish `bloodstone.pages` with a BSC2 checkpoint.
+Reserve this filename and `bloodstone.pages.next` for the store.
+This is an explicit blocking operation. Full open still checks the
+entire journal and ignores the pages. Use `open_fast` to restore them.
+BSC1 checkpoints and existing BST1 journals remain readable.
+
+**Only the indexed prefix is accelerated.** `lookup_bytes(db)` reports
+its end offset. Newer links are scanned normally, even after later
+automatic or manual checkpoints. Those checkpoints carry forward the
+same directory. Rebuild the pages separately when suffix scans become
+expensive. A missing, truncated, corrupt or overfull page falls back to
+the original chain. A full open followed by a checkpoint without another
+lookup build publishes BSC1 without the directory.
+
+Each page holds a bounded list of ID fingerprints and frame offsets for
+one bucket, including read-only expectations. The checkpoint protects
+the occupied count and CRC for each page. The reader verifies the page
+and locates its exact cursor link before skipping unrelated frames.
+Candidate frames still undergo checksum and full identifier checks.
+Optimistic checks, deduplication and recovery always use journal chains.
+Loads also skip definite Bloom misses and stop at a matching expectation
+of revision zero. Pass `true` as the final argument to `history` or
+`load_all` for the original exhaustive chain traversal.
+
 ## Verify and measure
+
+See [paired lookup and automatic checkpoint results](LOOKUP.md).
 
 See [the 100 GB checkpoint experiment](SCALE.md) and
 [the 10 GB history and group commit results](HISTORY.md) for the

@@ -1,7 +1,30 @@
 namespace bloodstone
 
-// BSC1 is disposable. Fixed layout, no allocations from disk counts:
-// 84-byte header, two pairs of offset/filter arrays, trailing CRC32C.
+// BSC1 has an 84-byte header, two pairs of offset/filter arrays and
+// a trailing CRC32C. BSC2 adds the page directory before that CRC.
+@derive(Copy)
+priv struct Policy { events: u64, bytes: u64, saved: Cursor, automatic: u64, deferred: Option<std.sys.IoKind> }
+
+/// Enable on this handle. Zero disables a threshold. Both zero disable
+/// automatic publication. A group is never split to meet a threshold.
+pub fn automatic_checkpoints(mut db: Store, events: u64 = 65536, bytes: u64 = 268435456) {
+    db.policy.deferred = .None
+    db.policy.events = events
+    db.policy.bytes = bytes
+}
+
+pub fn automatic_count(db: Store) -> u64 { db.policy.automatic }
+
+/// Automatic staging is paused until reconfiguration or a successful
+/// explicit checkpoint. The journal and prior checkpoint remain valid.
+pub fn checkpoint_deferred(db: Store) -> Option<std.sys.IoKind> { db.policy.deferred }
+
+priv fn due(db: Store) -> bool {
+    if db.policy.deferred is .Some(_) { return false }
+    (db.policy.events!=0 && db.end.last-db.policy.saved.last>=db.policy.events) ||
+        (db.policy.bytes!=0 && db.end.offset-db.policy.saved.offset>=db.policy.bytes)
+}
+
 priv fn stamp(stat: std.sys.Stat) -> u64 {
     fingerprint("${stat.modified.ns}/${stat.changed.ns}")
 }
@@ -32,10 +55,10 @@ priv fn write_words(fd: std.os.Fd, words: Vec<u64>, crc: u32) -> u32
     check
 }
 
-priv fn write_cache(db: Store, path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+priv fn cache_header(db: Store) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let stat = std.sys.Fs.stat_fd(db.fd)?
     let h = std.bytes.Bytes.new()
-    h.push_str("BSC1")
+    h.push_str(if db.directory.through==0 { "BSC1" } else { "BSC2" })
     h.push_u64_le(stat.dev)
     h.push_u64_le(stat.inode)
     h.push_u64_le(stat.inode_hi)
@@ -46,21 +69,41 @@ priv fn write_cache(db: Store, path: str) needs { std.sys.Fs } fails { Error, st
     h.push_u64_le(stamp(stat))
     h.push_u64_le(anchor(db.fd,0,db.end,false)?)
     h.push_u64_le(anchor(db.fd,db.last_frame,db.end,true)?)
+    h
+}
+
+priv fn stage_cache(db: Store, path: str, h: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
     let fd = std.sys.Fs.open(path,.CreateNew)?
-    {
-        errdefer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.write_all(fd,h.view_of())?
-        let crc = std.hash.crc32c(h.view_of())
-        crc = write_words(fd,db.heads.buckets,crc)?
-        crc = write_words(fd,db.heads.bits,crc)?
-        crc = write_words(fd,db.keys.buckets,crc)?
-        crc = write_words(fd,db.keys.bits,crc)?
-        let trailer = std.bytes.Bytes.new()
-        trailer.push_u32_le(crc)
-        std.sys.Fs.write_all(fd,trailer.view_of())?
-        std.sys.Fs.sync(fd,.Stable)?
+    let written = try write_contents(db,fd,h)
+    let closed = try std.sys.Fs.close(move fd)
+    // A second error at close must not turn a storage fault into an
+    // apparently harmless out-of-space or permissions failure.
+    if closed is .Err(e) && !recoverable_stage(e.kind) { fail e.clone() }
+    if written is .Err(e) && !recoverable_stage(e.kind) { fail e.clone() }
+    if written is .Err(e) { std.sys.Fs.remove(path)?; fail e.clone() }
+    if closed is .Err(e) { std.sys.Fs.remove(path)?; fail e.clone() }
+}
+
+priv fn write_contents(db: Store, fd: std.os.Fd, h: std.bytes.Bytes) needs { std.sys.Fs }
+    fails { std.sys.IoError } {
+    std.sys.Fs.write_all(fd,h.view_of())?
+    let crc = std.hash.crc32c(h.view_of())
+    crc = write_words(fd,db.heads.buckets,crc)?
+    crc = write_words(fd,db.heads.bits,crc)?
+    crc = write_words(fd,db.keys.buckets,crc)?
+    crc = write_words(fd,db.keys.bits,crc)?
+    if db.directory.through!=0 {
+        let marker = std.bytes.Bytes.new()
+        marker.push_u64_le(db.directory.through)
+        std.sys.Fs.write_all(fd,marker.view_of())?
+        crc = std.hash.crc32c_from(crc,marker.view_of())
+        crc = write_words(fd,db.directory.pages,crc)?
     }
-    std.sys.Fs.close(move fd)?
+    let trailer = std.bytes.Bytes.new()
+    trailer.push_u32_le(crc)
+    std.sys.Fs.write_all(fd,trailer.view_of())?
+    std.sys.Fs.sync(fd,.Stable)?
 }
 
 priv fn large_history(len: u64) -> bool { len>=2147483648 }
@@ -80,16 +123,40 @@ priv fn prepare_indexes(mut db: Store, large: bool) needs { std.sys.Fs } fails {
 
 /// Publish the current durable prefix while holding the journal lock.
 pub fn checkpoint(mut db: Store) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    publish_checkpoint(mut db,true)?
+}
+
+priv fn publish_checkpoint(mut db: Store, sync_log: bool) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     guard(mut db)?
     errdefer { db.poisoned = true }
     prepare_indexes(mut db,large_history(db.end.offset))?
     let path = "${db.root}/bloodstone.idx"
     let temp = "$path.next"
-    if std.sys.Fs.exists(temp)? { std.sys.Fs.remove(temp)? }
-    std.sys.Fs.sync(db.fd,.Stable)?
-    write_cache(db,temp)?
+    if sync_log { std.sys.Fs.sync(db.fd,.Stable)? }
+    let h = cache_header(db)?
+    // Only named resource failures on the disposable temporary file
+    // are recoverable. Never suppress EIO, journal or rename errors.
+    stage_cache(db,temp,h) catch {
+        std.sys.IoError { kind, path: failed } => {
+            if !sync_log && recoverable_stage(kind) {
+                db.policy.deferred = .Some(kind)
+                return
+            }
+            fail std.sys.IoError { kind, path: failed }
+        }
+    }
     std.sys.Fs.rename(temp,path)?
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(db.root))?
+    db.policy.saved = db.end
+    db.policy.deferred = .None
+}
+
+priv fn recoverable_stage(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Other { code } => code==std.os.ENOSPC
+        .Denied | .NotPermitted | .Exists | .IsDir | .NotDir => true
+        _ => false
+    }
 }
 
 @derive(Copy)
@@ -124,8 +191,10 @@ priv fn restore(mut db: Store, stat: std.sys.Stat) -> bool
     if cache.kind!=.File || cache.len<88 { return false }
     let h = std.sys.Fs.read_exact_at(fd,0,84)?
     let words = std.bytes.load_u64_le(h,52)
-    if (words!=262144 && words!=2097152) || cache.len!=88+16*(65536+words) { return false }
-    if std.bytes.load_u32_le(h,0)!=std.bytes.load_u32_le(std.bytes.of_str("BSC1"),0) ||
+    let indexed = std.bytes.load_u32_le(h,0)==std.bytes.load_u32_le(std.bytes.of_str("BSC2"),0)
+    let extra: u64 = if indexed { 8+65536*8 } else { 0 }
+    if (words!=262144 && words!=2097152) || cache.len!=88+extra+16*(65536+words) { return false }
+    if (!indexed && std.bytes.load_u32_le(h,0)!=std.bytes.load_u32_le(std.bytes.of_str("BSC1"),0)) ||
         std.bytes.load_u64_le(h,4)!=stat.dev || std.bytes.load_u64_le(h,12)!=stat.inode ||
         std.bytes.load_u64_le(h,20)!=stat.inode_hi { return false }
     let end = Cursor { offset: std.bytes.load_u64_le(h,28), last: std.bytes.load_u64_le(h,36) }
@@ -138,14 +207,26 @@ priv fn restore(mut db: Store, stat: std.sys.Stat) -> bool
     read_words(fd,mut scan,mut db.heads.bits,0,false)?
     read_words(fd,mut scan,mut db.keys.buckets,tail+1,true)?
     read_words(fd,mut scan,mut db.keys.bits,0,false)?
+    let dir = no_lookup()
+    if indexed {
+        let marker = std.sys.Fs.read_exact_at(fd,scan.offset,8)?
+        scan.crc = std.hash.crc32c_from(scan.crc,marker)
+        scan.offset += 8
+        dir.through = std.bytes.load_u64_le(marker,0)
+        if dir.through==0 || dir.through>end.offset { return false }
+        dir.pages = Vec.filled(65536,0)
+        read_words(fd,mut scan,mut dir.pages,0,false)?
+    }
     let trailer = std.sys.Fs.read_exact_at(fd,scan.offset,4)?
     if !scan.valid || scan.crc!=std.bytes.load_u32_le(trailer,0) { return false }
     if end.offset>stat.len { fail Error.Corrupt }
     if end.offset==stat.len && std.bytes.load_u64_le(h,60)!=stamp(stat) { return false }
     if anchor(db.fd,0,end,false)?!=std.bytes.load_u64_le(h,68) ||
         anchor(db.fd,tail,end,true)?!=std.bytes.load_u64_le(h,76) { return false }
+    db.directory = dir
     db.end = end
     db.last_frame = tail
+    db.policy.saved = end
     db.restored = end.last
     true
 }

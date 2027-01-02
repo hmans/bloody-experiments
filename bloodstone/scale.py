@@ -1,4 +1,5 @@
 """Opt-in 10M-stream experiment. Run from the workspace root on macOS/APFS."""
+import argparse
 import fcntl
 import os
 from pathlib import Path
@@ -54,7 +55,7 @@ def show(log):
     return stat.st_size
 
 
-def second_phase(root):
+def second_phase(root, lookup=False):
     log = Path(root, "bloodstone.log")
     start = time.monotonic()
     extend(root, COUNT)
@@ -63,6 +64,22 @@ def second_phase(root):
     if size < 100_000_000_000:
         raise RuntimeError("undersized log")
     history.run(root, "checkpoint")
+    if lookup:
+        space(48)
+        history.run(root, "index")
+        for name in ("bloodstone.pages", "bloodstone.idx"):
+            print(name, flush=True)
+            show(Path(root, name))
+        history.run(root, "paired")
+        history.run(root, "random")
+        if show(log) != size:
+            raise RuntimeError("index or lookup changed fixture")
+        history.run(root, "auto")
+        final = show(log)
+        history.run(root, "auto-verify")
+        if final <= size or show(log) != final:
+            raise RuntimeError("unexpected verification length")
+        return
     for _ in range(5):
         history.run(root, "fast")
     if show(log) != size:
@@ -75,6 +92,9 @@ def second_phase(root):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--lookup", action="store_true", help="measure aggregate reads and checkpoint pauses")
+    args = parser.parse_args()
     if sys.platform != "darwin":
         sys.exit("This sparse fixture uses Darwin F_PUNCHHOLE")
     space(90)
@@ -88,7 +108,8 @@ if __name__ == "__main__":
         print(f"build {time.monotonic()-start:.3f}s", flush=True)
         log = Path(root, "bloodstone.log")
         dense = show(log)
-        history.run(root, "dense")
+        if not args.lookup:
+            history.run(root, "dense")
         if show(log) != dense:
             raise RuntimeError("verification changed dense fixture")
-        second_phase(root)
+        second_phase(root, args.lookup)
