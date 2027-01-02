@@ -25,7 +25,7 @@ git archive 8d60b69b9f3562a3b63ebd28f26d003abcbab688 | tar -xf - -C .context/v2-
 cp bloodychat/assets.blood .context/v2-src/bloodychat/
 (cd .context/v2-src && blood build bloodstreamcli.server.main --release -o ../base)
 blood build bloodstreamcli.server.main --release -o .context/candidate
-python3 -B tests/voter_upgrade.py .context/base .context/candidate
+python3 -B tests/voter_upgrade.py .context/base .context/candidate --legacy R3V2
 python3 -B tests/voter_bench.py .context/base .context/candidate > .context/voters.jsonl
 ```
 

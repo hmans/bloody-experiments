@@ -7,12 +7,13 @@ mkdir -p "$out"
 # Stage a fresh private workspace. Never leave stale package sources in a build.
 src=$(mktemp -d "$out/src.XXXXXXXX")
 trap 'rm -rf "$src"' EXIT
-cp workspace.blood package.lock "$src"
+# This experiment instruments the private JSON reader and writer at #15.
+# Pin both sides, including the fixture server, even after product upgrades.
+base=b0a95f7821222707ebe7f22a14f4e9f57580bd88
+git archive "$base" workspace.blood package.lock bloodstream bloodflow cli/package.blood cli/server.blood > "$src/base.tar"
+tar -xf "$src/base.tar" -C "$src"
+cp "$src/bloodstream/votes.blood" "$src/original"
 sed -i "" 's/, "bloodychat", "cli"//' "$src/workspace.blood"
-for dir in bloodstream bloodflow; do
-    mkdir -p "$src/$dir"
-    cp "$dir"/*.blood "$src/$dir"
-done
 cp benchmarks/journal/journal.blood benchmarks/journal/binary.blood "$src/bloodstream/"
 # Stop at generation boundaries instead of timing a replacement as an append.
 python3 - "$src/bloodstream/votes.blood" <<'PY'
@@ -42,13 +43,11 @@ fi
 (cd "$src" && blood build bloodstream.main --release -o "$out/blood")
 # Keep the server and package tests on the original reader.
 cp "$src/bloodstream/votes.blood" "$src/guarded"
-cp bloodstream/votes.blood "$src/bloodstream/"
+cp "$src/original" "$src/bloodstream/votes.blood"
 if [ "${1:-}" = --test ]; then
     (cd "$src" && blood check && blood test)
 fi
 if [ "${1:-}" = --test ] || [ "${1:-}" = --recovery ]; then
-    mkdir "$src/cli"
-    cp cli/package.blood cli/server.blood "$src/cli"
     sed -i "" 's/"bloodflow"/"bloodflow", "cli"/' "$src/workspace.blood"
     (cd "$src" && blood build bloodstreamcli.server.main -o "$out/server")
 fi

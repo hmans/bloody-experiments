@@ -366,7 +366,7 @@ priv fn interrupted_promise(seed: u64)
     let _ = std.sim.Disk.run(.CutCrash { seed })?
     if seed==193 {
         let bytes = std.sys.Fs.read("/node1/r3.json")?
-        let size = journal_frame("R3D3",std.json.encode(VoteDelta { promised: 8, through: 0, tip: 0 }),0).len()
+        let size = delta_frame(VoteDelta { promised: 8, through: 0, tip: 0 },0).len()
         for i in bytes.len()-size..bytes.len() { assert bytes[i]==0 }
         let (prior,_) = read_votes(bytes[0..bytes.len()-size])?
         assert prior.accepted==3
@@ -385,4 +385,19 @@ priv fn interrupted_promise(seed: u64)
     s.nodes[1].r.dir.slots -= 1
     s.nodes[1].r.dir.count -= 2
     assert !complete_prefix(s.nodes[1], chosen)
+}
+
+test "prepare cannot inherit a value the voter cannot recover" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, http.Client.Stub(.empty()), MemoryPeers } {
+        std.sim.Env.seed(5)
+        let s = Schedule { cut: 1113 }
+        for i in 0..3 { s.nodes.push(reboot(i,true)?) }
+        s.nodes[1].r.vote.promised = 3
+        s.nodes[1].r.vote.accepted = 3
+        s.nodes[1].r.vote.slot = 1
+        s.nodes[1].r.vote.value = [Write { subject: "*", payload: "bad" }]
+        std.sim.Env.advance_ns(750000000)
+        assert !turn(mut s,0,1)?
+        assert !s.nodes[0].r.leader && reboot(0,false)?.r.vote.accepted==0
+    }
 }

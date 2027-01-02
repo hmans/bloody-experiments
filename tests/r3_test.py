@@ -256,7 +256,14 @@ def checkpoint_restart(c):
             value = str(i) + 'x' * 6000
             ack = rpc(leader, 'commit', filter='log', expected=i,
                       batch=[dict(subject='log', payload=value)])
-            assert ack['status'] == 'ok' and ack['head'] == i+1
+            if ack['status'] != 'ok' or ack['head'] != i+1:
+                states = {}
+                for port, node in c.nodes.items():
+                    try:
+                        states[port] = rpc(port, 'status')
+                    except OSError as err:
+                        states[port] = (str(err), node.poll())
+                raise AssertionError((i, leader, ack, states))
             expected.append(value)
         c.leader(end)
         for port in c.ports:
@@ -264,7 +271,7 @@ def checkpoint_restart(c):
         for port in c.ports:
             if end == 330:
                 with (c.root / str(port) / 'r3.json').open('ab') as votes:
-                    votes.write(b'R3D3')
+                    votes.write(b'R3DB')
             c.start(port)
         leader = c.leader(end)
         actual = []

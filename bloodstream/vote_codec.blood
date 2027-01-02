@@ -1,0 +1,210 @@
+namespace bloodstream
+
+// The snapshot retains Vote's fields. The suffix stores opaque bytes,
+// because a certified batch is no longer a UTF-8 JSON string.
+priv struct BinRecord { sequence: u64, subject: str, payload: Vec<u8> }
+
+priv fn put_text(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn batch_size(batch: Vec<Write>) -> u64 {
+    let n: u64 = 4
+    for w in batch { n += 8+w.subject.len()+w.payload.len() }
+    n
+}
+
+priv fn put_batch(mut out: std.bytes.Bytes, batch: Vec<Write>) {
+    out.push_u32_le(batch.len().to_u32())
+    for w in batch {
+        put_text(mut out,w.subject)
+        put_text(mut out,w.payload)
+    }
+}
+
+priv fn packed_batch(batch: Vec<Write>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(batch_size(batch))
+    put_batch(mut out,batch)
+    out.into_vec()
+}
+
+priv fn packed_vote(v: Vote) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(if v.quorum { 1 } else { 0 })
+    out.push_u32_le(v.tip)
+    put_text(mut out,v.group)
+    put_text(mut out,v.epoch)
+    out.push_u64_le(v.id)
+    out.push_u64_le(v.promised)
+    out.push_u64_le(v.accepted)
+    out.push_u64_le(v.slot)
+    put_batch(mut out,v.value)
+    out.push_u32_le(v.suffix.len().to_u32())
+    for r in v.suffix {
+        out.push_u64_le(r.sequence)
+        put_text(mut out,r.subject)
+        out.push_u32_le(r.payload.len().to_u32())
+        out.push_bytes(r.payload.view_of())
+    }
+    out.push_u64_le(v.base)
+    out
+}
+
+priv fn bin_frame(magic: str, offset: u64, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(28+body.len())
+    out.push_str(magic)
+    out.push_u64_le(offset)
+    out.push_u64_le(body.len())
+    out.push_u32_le(std.hash.crc32c(body))
+    let check = std.hash.crc32c(out.view_of())
+    out.push_u32_le(check)
+    out.push_bytes(body)
+    out
+}
+
+priv fn bin64(mut r: std.bytes.Reader) -> u64 fails { Corrupt } {
+    let .Some(n) = r.u64_le() else { fail Corrupt {} }
+    n
+}
+
+priv fn bin32(mut r: std.bytes.Reader) -> u32 fails { Corrupt } {
+    let .Some(n) = r.u32_le() else { fail Corrupt {} }
+    n
+}
+
+priv fn bin_text(mut r: std.bytes.Reader) -> str fails { Corrupt } {
+    let n = bin32(mut r)?
+    let .Some(b) = r.take(n.to_u64()) else { fail Corrupt {} }
+    std.text.from_utf8_slice(b) catch { _ => fail Corrupt {} }
+}
+
+priv fn bin_count(mut r: std.bytes.Reader, width: u64) -> u64 fails { Corrupt } {
+    let n = bin32(mut r)?.to_u64()
+    if n>65536 || n>r.remaining()/width { fail Corrupt {} }
+    n
+}
+
+priv fn bin_batch(mut r: std.bytes.Reader) -> Vec<Write> fails { Corrupt } {
+    let n = bin_count(mut r,8)?
+    let batch: Vec<Write> = Vec.with_capacity(n)
+    for i in 0..n {
+        let subject = bin_text(mut r)?
+        let payload = bin_text(mut r)?
+        batch.push(Write { subject, payload })
+    }
+    check_batch(batch)?
+    batch
+}
+
+priv fn bin_snapshot(mut r: std.bytes.Reader) -> Vote fails { Corrupt } {
+    let .Some(q) = r.u8() else { fail Corrupt {} }
+    if q>1 { fail Corrupt {} }
+    let v = Vote { quorum: q==1 }
+    v.tip = bin32(mut r)?
+    v.group = bin_text(mut r)?
+    v.epoch = bin_text(mut r)?
+    v.id = bin64(mut r)?
+    v.promised = bin64(mut r)?
+    v.accepted = bin64(mut r)?
+    v.slot = bin64(mut r)?
+    v.value = bin_batch(mut r)?
+    let count = bin_count(mut r,16)?
+    for i in 0..count {
+        let sequence = bin64(mut r)?
+        let subject = bin_text(mut r)?
+        let n = bin32(mut r)?
+        let .Some(payload) = r.take(n.to_u64()) else { fail Corrupt {} }
+        v.suffix.push(BinRecord { sequence, subject, payload: payload.to_vec() })
+    }
+    v.base = bin64(mut r)?
+    v
+}
+
+@derive(std.Json)
+priv struct LegacyVote {
+    quorum: bool = false,
+    tip: u32 = 0,
+    group: str = "",
+    epoch: str = "",
+    id: u64 = 0,
+    promised: u64 = 0,
+    accepted: u64 = 0,
+    slot: u64 = 0,
+    value: Vec<Write> = [],
+    suffix: Vec<Record> = [],
+    base: u64 = 0,
+}
+
+// History still has a JSON byte limit. Avoid re-encoding when even
+// six bytes per input byte plus the object syntax fit comfortably.
+priv fn check_batch(batch: Vec<Write>) fails { Corrupt } {
+    if batch.len()>65536 { fail Corrupt {} }
+    for w in batch {
+        if w.subject.len()>256 || (try validate(w.subject,false)) is .Err { fail Corrupt {} }
+    }
+    if batch_size(batch)>150000 && std.json.encode(batch).len()>900000 { fail Corrupt {} }
+}
+
+priv fn same_batch(a: Vec<Write>, b: Vec<Write>) -> bool {
+    if a.len()!=b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].subject!=b[i].subject || a[i].payload!=b[i].payload { return false }
+    }
+    true
+}
+
+priv fn recovered_batch(item: BinRecord) -> Vec<Write> fails { Corrupt } {
+    let r = std.bytes.Reader.new(item.payload.view_of())
+    let batch = bin_batch(mut r)?
+    if item.subject!="r3.batch" || batch.is_empty() || !r.is_empty() { fail Corrupt {} }
+    batch
+}
+
+priv fn legacy_vote(old: LegacyVote) -> Vote fails { Corrupt, std.json.Bad } {
+    let v = Vote { quorum: old.quorum, tip: old.tip, group: old.group.clone(),
+        epoch: old.epoch.clone(), id: old.id, promised: old.promised,
+        accepted: old.accepted, slot: old.slot, value: old.value.clone(), base: old.base }
+    check_batch(v.value)?
+    for item in old.suffix {
+        if item.payload.len()>900000 { fail Corrupt {} }
+        let batch = std.json.decode<Vec<Write>>(item.payload)?
+        v.suffix.push(BinRecord { sequence: item.sequence, subject: item.subject.clone(), payload: packed_batch(batch) })
+    }
+    v
+}
+
+priv fn snapshot_body(body: [u8], binary: bool) -> Vote fails { Corrupt, std.json.Bad } {
+    if !binary { return legacy_vote(std.json.decode_bytes<LegacyVote>(body)?)? }
+    let r = std.bytes.Reader.new(body)
+    let v = bin_snapshot(mut r)?
+    if !r.is_empty() { fail Corrupt {} }
+    v
+}
+
+priv fn delta_body(body: [u8], binary: bool) -> VoteDelta fails { Corrupt, std.json.Bad } {
+    if !binary {
+        let d = std.json.decode_bytes<VoteDelta>(body)?
+        check_batch(d.accept)?
+        check_batch(d.learn)?
+        return d
+    }
+    let r = std.bytes.Reader.new(body)
+    let promised = bin64(mut r)?
+    let through = bin64(mut r)?
+    let tip = bin32(mut r)?
+    let accept = bin_batch(mut r)?
+    let learn = bin_batch(mut r)?
+    if !r.is_empty() { fail Corrupt {} }
+    VoteDelta { promised, through, tip, accept, learn }
+}
+
+priv fn delta_frame(d: VoteDelta, offset: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(20+batch_size(d.accept)+batch_size(d.learn))
+    out.push_u64_le(d.promised)
+    out.push_u64_le(d.through)
+    out.push_u32_le(d.tip)
+    put_batch(mut out,d.accept)
+    put_batch(mut out,d.learn)
+    bin_frame("R3DB",offset,out.view_of())
+}
