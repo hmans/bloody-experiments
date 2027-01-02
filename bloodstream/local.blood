@@ -1,0 +1,167 @@
+namespace bloodstream
+
+// The local manifest replaces the v2 stream manifest in one stable rename.
+// Old binaries reject version 5. There is no bucket or publication worker.
+priv fn publish_local(root: str, group: str, last: u64, checksum: u32, directory: u32)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.json.encode(Catalog { version: 5, group: group.clone(), epoch: "",
+        last, packed: last, checksum, directory })
+    let encoded = std.json.encode(Envelope { data: data.clone(), checksum: crc(data) })
+    std.sys.Fs.write_durable("$root/manifest.json",std.bytes.of_str(encoded),.Stable)?
+}
+
+// The open pack is a read cache of chosen values protected by the voter
+// journal. Only publish complete batches. Never use a peer's file offsets.
+priv fn local_group(mut b: Broker, batch: Vec<Write>, migrating: bool = false)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let slot = slots(b.r)+1
+    let bytes = encode_slot(slot,b.r.dir.checksum,std.json.encode(batch))
+    let check = std.hash.crc32c(bytes)
+    let .Ok(added) = try append_member(mut b.r.dir.tail,bytes,batch,check) else { fail wire_error() }
+    if !added {
+        seal_local(mut b,migrating)?
+        let .Ok(true) = try append_member(mut b.r.dir.tail,bytes,batch,check) else { fail wire_error() }
+    }
+    let loc = SlotLocation { offset: (b.r.dir.tail.bytes.len()-bytes.len()).to_u32(), length: bytes.len().to_u32() }
+    index_chosen(mut b,batch,check,loc)?
+}
+
+priv fn seal_local(mut b: Broker, migrating: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = b.r.dir.tail.entries.len()/12
+    if n==0 { return }
+    let last = slots(b.r)
+    let root = b.stream.root
+    let body = std.hash.crc32c(b.r.dir.tail.bytes.view_of())
+    let .Ok(index) = try pack_directory(b.r.dir.tail,last,b.r.dir.directory,b.r.dir.boundary,body) else { fail wire_error() }
+    let directory = std.hash.crc32c(index.view_of())
+    std.sys.Fs.write_durable("$root/$last-$body.seg",b.r.dir.tail.bytes.view_of(),.Stable)?
+    std.sys.Fs.write_durable("$root/$last-$directory.idx",index.view_of(),.Stable)?
+    if !migrating { publish_local(root,b.r.vote.group,last,b.r.dir.checksum,directory)? }
+    let rows = std.bytes.Bytes.new()
+    for i in last-n+1..=last {
+        let loc = entry(b.r.dir,i)?
+        loc.pack = last
+        loc.digest = body
+        encode_entry(mut rows,i,loc)
+    }
+    write_entries(b.r.dir,last-n+1,rows.view_of())?
+    b.r.dir.directory = directory
+    b.r.dir.boundary = b.r.dir.checksum
+    b.r.dir.tail = Pack {}
+    b.r.vote.base = last
+    b.r.vote.tip = b.r.dir.checksum
+}
+
+priv fn flush_suffix(mut b: Broker) needs { std.sys.Fs } fails { std.sys.IoError } {
+    seal_local(mut b,false)?
+}
+
+priv fn import_record(mut b: Broker, item: Record)
+    needs { std.sys.Fs } fails { std.sys.IoError, Corrupt, std.json.Bad } {
+    if item.subject!="r3.batch" || item.sequence!=slots(b.r)+1 || item.payload.len()>900000 { fail Corrupt {} }
+    let batch = std.json.decode<Vec<Write>>(item.payload)?
+    if batch.is_empty() { fail Corrupt {} }
+    local_group(mut b,batch,true)?
+}
+
+// Stage the old stream a block at a time. Leave the v2 manifest, WAL and
+// segments authoritative until the whole prefix and journal agree.
+priv fn migrate_local(mut b: Broker, bytes: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError, Corrupt, std.json.Bad } {
+    let state = parse_index(bytes)?
+    if state.width!=64 || !state.tail.is_empty() { fail Corrupt {} }
+    for seg in state.segments {
+        if seg.archived { fail Corrupt {} }
+        let fd = std.sys.Fs.open("${b.stream.root}/${segment_key(seg)}",.ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        for block in seg.blocks {
+            if block.last-block.first>=16 || block.raw_size>16*900036 || block.length>16777216 { fail Corrupt {} }
+            let compressed = std.sys.Fs.read_exact_at(fd,block.offset,block.length)?
+            for item in unpack(compressed,block)? { import_record(mut b,item)? }
+        }
+    }
+    let first = slots(b.r)+1
+    // A legacy WAL can contain 63 nearly 900 KB groups.
+    let fd = std.sys.Fs.open("${b.stream.root}/$first.wal",.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let at: u64 = 0
+    while at<size {
+        if size-at<12 || slots(b.r)+1-first>=state.width-1 { fail Corrupt {} }
+        let length = std.bytes.load_u64_le(std.sys.Fs.read_exact_at(fd,at,8)?,0)
+        if length>900024 || length>size-at-12 { fail Corrupt {} }
+        let data = std.sys.Fs.read_exact_at(fd,at,length+12)?
+        let records = decode_frames(data,slots(b.r)+1)?
+        import_record(mut b,records[0])?
+        at += length+12
+    }
+    seal_local(mut b,true)?
+}
+
+priv fn recover_local(mut b: Broker, vote: Vote)
+    needs { std.sys.Fs, http.Client } fails { std.sys.IoError, http.ClientError, Corrupt, std.json.Bad } {
+    let root = b.stream.root
+    b.r.dir.local = root.clone()
+    let bytes = std.sys.Fs.read("$root/manifest.json")?
+    let env = std.json.decode_bytes<Envelope>(bytes)?
+    if crc(env.data)!=env.checksum { fail Corrupt {} }
+    let migrating = (try std.json.decode<Catalog>(env.data)) is .Err
+    if migrating {
+        migrate_local(mut b,bytes)?
+    } else {
+        let head = std.json.decode<Catalog>(env.data)?
+        if head.version!=5 || head.last!=head.packed || head.group!=vote.group ||
+            !head.epoch.is_empty() || head.cleaning { fail Corrupt {} }
+        cold_history(mut b,head,Vote {})?
+        b.r.dir.directory = head.directory
+        b.r.dir.boundary = head.checksum
+    }
+    let last = slots(b.r)
+    if vote.base>last || (vote.tip!=0 && entry(b.r.dir,vote.base)?.checksum!=vote.tip) { fail Corrupt {} }
+    for i in 0..vote.suffix.len() {
+        let item = vote.suffix[i]
+        if item.sequence!=vote.base+i+1 || item.subject!="r3.batch" { fail Corrupt {} }
+        if item.sequence<=last {
+            let (_,_,batch) = load_group(b.r.dir,item.sequence)?
+            if std.json.encode(batch)!=item.payload { fail Corrupt {} }
+        } else { import_record(mut b,item)? }
+    }
+    verify_open(vote,slots(b.r))?
+    if migrating || last<slots(b.r) {
+        seal_local(mut b,true)?
+        publish_local(root,vote.group,slots(b.r),b.r.dir.checksum,b.r.dir.directory)?
+    }
+}
+
+/// Offline verification through the normal voter recovery and repair reader.
+/// As on a normal boot, take the writer lock and checkpoint recovered votes.
+pub fn verify_local(root: str, addr: std.sys.SocketAddr, group: str)
+    needs { std.sys.Fs, http.Client, std.sys.Stdio }
+    fails { std.sys.IoError, http.ClientError, Corrupt, std.json.Bad } {
+    let .Some(lock) = std.sys.Fs.try_lock_path("$root/writer.lock")? else { fail wire_error() }
+    defer lock.release()
+    let b = restore_r3(voter_stream(root),addr,group)?
+    let revisions: u64 = 0
+    let digest: u32 = 0
+    let count: u64 = 0
+    let bytes: u64 = 0
+    for slot in 1..=slots(b.r) {
+        let (base,_,batch) = load_group(b.r.dir,slot)?
+        if base!=count { fail Corrupt {} }
+        for item in batch {
+            bytes += item.payload.len()
+            count += 1
+            let latest = disk_head(b.r.dir,item.subject)?
+            if latest<count { fail Corrupt {} }
+            if latest==count { revisions += 1 }
+        }
+        let data = std.bytes.Bytes.new()
+        data.push_u32_le(digest)
+        data.push_str(std.json.encode(batch))
+        digest = std.hash.crc32c(data.view_of())
+        if slot%10000==0 { std.sys.Stdio.write_out("verified $slot slots\n")? }
+    }
+    if revisions!=b.r.dir.subjects.rows || count!=sequence_head(b) { fail Corrupt {} }
+    std.sys.Stdio.write_out("records=$count subjects=${b.r.dir.subjects.rows} bytes=$bytes digest=$digest\n")?
+}

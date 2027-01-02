@@ -13,12 +13,18 @@ priv fn directory_url(bucket: str, last: u64, digest: u32) -> str {
 // consists of unchanged independent gzip members, verified on range GET.
 priv fn read_directories(mut d: Directory, bucket: str, head: Catalog, tip: u32)
     needs { std.sys.Fs, http.Client } fails { std.sys.IoError, http.ClientError, Corrupt } {
+    let index = !d.path.is_empty()
+    let subjects: Option<std.os.Fd> = if index { .Some(std.sys.Fs.open(d.subjects.path,.ReadWriteNoFollow)?) } else { .None }
+    defer close_index(move subjects)
     let last = head.packed
     let digest = head.directory
     let checksum = tip
     while last>0 {
-        let resp = cold_get(directory_url(bucket,last,digest),2000)?
-        let raw = resp.bytes()
+        let raw = if d.local.is_empty() {
+            cold_get(directory_url(bucket,last,digest),2000)?.body
+        } else {
+            std.sys.Fs.read_regular_bounded_nofollow("${d.local}/$last-$digest.idx",2097152)?.into_vec()
+        }
         if raw.len()<36 || std.hash.crc32c(raw)!=digest || std.bytes.load_u64_le(raw,0)!=last { fail Corrupt {} }
         digest = std.bytes.load_u32_le(raw,8)
         let previous = std.bytes.load_u32_le(raw,12)
@@ -42,7 +48,7 @@ priv fn read_directories(mut d: Directory, bucket: str, head: Catalog, tip: u32)
             if after>=count || size>256 || size>raw.len()-at { fail Corrupt {} }
             let .Ok(name) = try std.text.from_utf8_slice(raw[at..at+size]) else { fail Corrupt {} }
             if (try validate(name,false)) is .Err { fail Corrupt {} }
-            if !d.path.is_empty() { subject_row(mut d.subjects,name,d.count+after,true)? }
+            if subjects is .Some(fd) { update_row(mut d.subjects,fd,name,d.count+after,true)? }
             at += size
         }
         d.count += count
@@ -56,6 +62,10 @@ priv fn read_directories(mut d: Directory, bucket: str, head: Catalog, tip: u32)
             encode_entry(mut data,last-n+i+1,SlotLocation { end, pack: last, digest: body,
                 checksum: std.bytes.load_u32_le(raw,32+i*12), offset: offset.to_u32(), length })
             offset += length.to_u64()
+        }
+        if !d.local.is_empty() {
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow("${d.local}/$last-$body.seg",2097152)?
+            if bytes.len()!=offset || std.hash.crc32c(bytes.view_of())!=body { fail Corrupt {} }
         }
         if !d.path.is_empty() { write_entries(d,last-n+1,data.view_of())? }
         last -= n
@@ -86,9 +96,18 @@ priv fn seal_pack(bucket: str, mut head: Catalog, p: Pack, previous: u32)
     let last = head.packed+n
     let digest = std.hash.crc32c(p.bytes.view_of())
     immutable(pack_url(bucket,last,digest),p.bytes.view_of())?
+    let data = pack_directory(p,last,head.directory,previous,digest)?
+    head.directory = std.hash.crc32c(data.view_of())
+    immutable(directory_url(bucket,last,head.directory),data.view_of())?
+    head.packed = last
+    head.version = 3
+}
+
+priv fn pack_directory(p: Pack, last: u64, directory: u32, previous: u32, digest: u32) -> std.bytes.Bytes fails { Corrupt } {
+    let n = p.entries.len()/12
     let data = std.bytes.Bytes.new()
     data.push_u64_le(last)
-    data.push_u32_le(head.directory)
+    data.push_u32_le(directory)
     data.push_u32_le(previous)
     data.push_u32_le(digest)
     data.push_u32_le(n.to_u32())
@@ -99,10 +118,7 @@ priv fn seal_pack(bucket: str, mut head: Catalog, p: Pack, previous: u32)
         data.push_u32_le(name.len().to_u32())
         data.push_str(name)
     }
-    head.directory = std.hash.crc32c(data.view_of())
-    immutable(directory_url(bucket,last,head.directory),data.view_of())?
-    head.packed = last
-    head.version = 3
+    data
 }
 
 // Fixed input order also fixes the directory bytes across process restarts.
@@ -114,6 +130,11 @@ priv fn add_member(mut p: Pack, resp: http.ClientResponse, slot: u64, check: u32
     if previous!=link || record.payload.len()>900000 { fail Corrupt {} }
     let batch = std.json.decode<Vec<Write>>(record.payload)?
     if batch.is_empty() { fail Corrupt {} }
+    append_member(mut p,resp.bytes(),batch,check)?
+}
+
+priv fn append_member(mut p: Pack, data: [u8], batch: Vec<Write>, check: u32) -> bool fails { Corrupt } {
+    if p.entries.len()==12288 || p.bytes.len()+data.len()>2097152 { return false }
     let budget: u64 = 0
     for item in batch {
         if item.subject.len()>256 || (try validate(item.subject,false)) is .Err { fail Corrupt {} }
@@ -123,8 +144,8 @@ priv fn add_member(mut p: Pack, resp: http.ClientResponse, slot: u64, check: u32
         return false
     }
     p.budget += budget
-    p.bytes.push_bytes(resp.bytes())
-    p.entries.push_u32_le(resp.bytes().len().to_u32())
+    p.bytes.push_bytes(data)
+    p.entries.push_u32_le(data.len().to_u32())
     p.entries.push_u32_le(batch.len().to_u32())
     p.entries.push_u32_le(check)
     for item in batch {
@@ -178,4 +199,11 @@ pub fn pack_s3(root: str, group: str, bucket: str)
         let _ = http.Client.execute(req)?.filter_status_ok()?
     }
     std.sys.Fs.remove(scratch.path)?
+}
+
+priv fn close_index(move fd: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move fd {
+        .Some(file) => std.sys.Fs.close_quiet(move file)
+        .None => {}
+    }
 }

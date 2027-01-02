@@ -30,16 +30,16 @@ test "later ballots cannot implicitly promote an old accepted value" {
         let addr = std.sys.SocketAddr.parse("127.0.0.1:1111")?
         let group = "1111,2222,3333"
         init_r3("/db", addr, group)?
-        let b = restore_r3(recover_files("/db", "")?, addr, group)?
+        let b = restore_r3(voter_stream("/db"), addr, group)?
         let req = Request { v: 1, op: "accept", group: group.clone(), ballot: 5, batch: [Write { subject: "x", payload: "old" }] }
         assert peer_request(mut b, req)?.status == "ok"
         let beat = Request { v: 1, op: "beat", group: group.clone(), ballot: 7, start: 2 }
         assert peer_request(mut b, beat)?.status == "behind"
-        assert b.records.is_empty()
+        assert sequence_head(b)==0
         let repair = Request { v: 1, op: "learn", group: group.clone(), ballot: 7, batch: [Write { subject: "x", payload: "new" }] }
         assert peer_request(mut b, repair)?.status == "ok"
-        let restored = restore_r3(recover_files("/db", "")?, addr, group)?
-        assert restored.records[0].payload == "new"
+        let restored = restore_r3(voter_stream("/db"), addr, group)?
+        assert cold_page(restored.r.dir,1)?[0].payload == "new"
     }
 }
 
@@ -97,7 +97,7 @@ test "legacy envelopes and V2 snapshots migrate with promise and accept intact" 
         old.push_bytes(journal_frame("R3V2",data,old.len()).view_of())
         for bytes in [std.bytes.of_str(env),old.into_vec()] {
             std.sys.Fs.write_durable("/db/r3.json",bytes,.Stable)?
-            let b = restore_r3(recover_files("/db","")?,addr,group)?
+            let b = restore_r3(voter_stream("/db"),addr,group)?
             assert b.r.vote.promised==7 && b.r.vote.accepted==4 && b.r.vote.value[0].payload=="pending"
             assert std.sys.Fs.read("/db/r3.json")?[3]==51
         }
@@ -117,7 +117,7 @@ test "crash on either side of local journal rotation preserves prefix and open v
         flush_suffix(mut b)?
         std.sim.Env.disk_crash()
         let recovered = reboot(0,false)?
-        assert recovered.records.len()==1 && recovered.r.vote.value[0].payload=="two"
+        assert sequence_head(recovered)==1 && recovered.r.vote.value[0].payload=="two"
         let two = recovered.r.vote.value.clone()
         promote(mut recovered,two,0)?
         recovered.r.transitions = 256
@@ -125,7 +125,7 @@ test "crash on either side of local journal rotation preserves prefix and open v
         assert recovered.r.transitions==0
         std.sim.Env.disk_crash()
         let rotated = reboot(0,false)?
-        assert rotated.records.len()==2 && rotated.records[1].payload=="two"
+        assert sequence_head(rotated)==2 && cold_page(rotated.r.dir,2)?[0].payload=="two"
         assert rotated.r.vote.slot==3 && rotated.r.vote.value[0].payload=="three"
     }
 }
@@ -154,10 +154,78 @@ test "local repair preserves mixed group boundaries across checkpoint and restar
             if i==1 { flush_suffix(mut b)? }
         }
         let restored = reboot(0,false)?
-        assert restored.records.len()==6 && slots(restored.r)==3
+        assert sequence_head(restored)==6 && slots(restored.r)==3
         for i in 0..groups.len() {
-            let batch = repair_batch(restored.r,restored.records,i+1)
+            let (_,_,batch) = load_group(restored.r.dir,i+1)?
             assert std.json.encode(batch)==std.json.encode(groups[i])
         }
+    }
+}
+
+test "unpublished local pack cannot certify the open accept" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, http.Client.Stub(.empty()) } {
+        std.sim.Env.seed(105)
+        let b = reboot(0,true)?
+        b.r.vote.promised = 3
+        let one: Vec<Write> = [Write { subject: "room.a", payload: "one" }]
+        accept_value(mut b,one)?
+        promote(mut b,one,0)?
+        // Both immutable files are stable. The manifest still points at zero.
+        seal_local(mut b,true)?
+        std.sim.Env.disk_crash()
+        let after = reboot(0,false)?
+        assert slots(after.r)==0 && after.r.vote.accepted==3
+        assert after.r.vote.value[0].payload=="one"
+        assert disk_head(after.r.dir,"room.a")?==0
+    }
+}
+
+test "local pack corruption stops replay and recovery, disposable indexes rebuild" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let b = reboot(0,true)?
+        let req = Request { v: 1, op: "learn", ballot: 5, group: peer_group(b.r),
+            batch: [Write { subject: "room.a", payload: "one" }, Write { subject: "room.b", payload: "two" }] }
+        let _ = peer_request(mut b,req)?
+        flush_suffix(mut b)?
+        let loc = entry(b.r.dir,1)?
+        let body = "/node0/1-${loc.digest}.seg"
+        let index = "/node0/1-${b.r.dir.directory}.idx"
+        std.sys.Fs.write_durable(b.r.dir.path,[1],.Stable)?
+        std.sys.Fs.write_durable(b.r.dir.subjects.path,[2],.Stable)?
+        let after = reboot(0,false)?
+        assert disk_head(after.r.dir,"room.*")?==2 && disk_head(after.r.dir,"room.a")?==1
+        assert cold_page(after.r.dir,2)?[0].payload=="two"
+        for path in [body.clone(),index,"/node0/manifest.json"] {
+            let data = std.sys.Fs.read(path)?
+            data[0] ^= 1
+            std.sys.Fs.write_durable(path,data,.Stable)?
+            if path==body { assert (try cold_page(after.r.dir,1)) is .Err }
+            let bad: Option<Broker> = try reboot(0,false)
+            assert bad.is_none()
+            data[0] ^= 1
+            std.sys.Fs.write_durable(path,data,.Stable)?
+        }
+    }
+}
+
+test "v2 migration validates the journal before publishing the local catalog" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.create_dir("/node0")?
+        let stream = create("/node0","",64)?
+        let batch: Vec<Write> = [Write { subject: "a", payload: "legacy" }]
+        let _ = stream.append("r3.batch",std.json.encode(batch))?
+        let vote = Vote { group: "1111,1112,1113", id: 1, promised: 4, accepted: 3, slot: 3, value: batch.clone() }
+        replace_vote("/node0",vote)?
+        let bad: Option<Broker> = try reboot(0,false)
+        assert bad.is_none()
+        assert recover_files("/node0","")?.state.tail.len()==1
+        vote.slot = 2
+        replace_vote("/node0",vote)?
+        let b = reboot(0,false)?
+        assert b.r.vote.promised==4 && b.r.vote.accepted==3 && b.r.vote.slot==2
+        assert cold_page(b.r.dir,1)?[0].payload=="legacy"
+        let old: Option<Stream> = try recover_files("/node0","")
+        assert old.is_none()
+        assert reboot(0,false)?.r.vote.slot==2
     }
 }

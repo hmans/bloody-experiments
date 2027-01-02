@@ -29,6 +29,11 @@ priv fn subject_row(mut s: Subjects, name: str, position: u64, reverse: bool)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(s.path,.ReadWriteNoFollow)?
     defer std.sys.Fs.close_quiet(move fd)
+    update_row(mut s,fd,name,position,reverse)?
+}
+
+priv fn update_row(mut s: Subjects, fd: std.os.Fd, name: str, position: u64, reverse: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
     let key = crc(name)%16384
     let first = s.roots.lookup(key) ?? 0
     let row = first

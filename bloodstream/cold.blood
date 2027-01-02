@@ -91,10 +91,7 @@ priv fn store_group(mut b: Broker, batch: Vec<Write>) -> bool needs { http.Clien
         return true
     }
     if head.checksum != b.r.dir.checksum { fail Corrupt {} }
-    let raw = std.bytes.Bytes.new()
-    raw.push_u32_le(head.checksum)
-    frame(mut raw,Record { sequence: slot, subject: "r3.batch", payload })
-    let data = std.compress.gzip.compress(raw.view_of())
+    let data = encode_slot(slot,head.checksum,payload)
     if b.packing is .Some(update) {
         let _ = install_packing(mut head,update)
         b.packing = .None
@@ -211,4 +208,11 @@ pub fn provision_s3(root: str, group: str, bucket: str, restore: bool, durabilit
         if quorum { std.sys.Fs.write_durable("$dir/chosen",[],.Stable)? }
         replace_vote(dir, Vote { id: i+1, group: group.clone(), epoch: epoch.clone(), base: head.last, quorum, tip: if quorum { head.checksum } else { 0 } })?
     }
+}
+
+priv fn encode_slot(slot: u64, previous: u32, payload: str) -> Vec<u8> {
+    let raw = std.bytes.Bytes.new()
+    raw.push_u32_le(previous)
+    frame(mut raw,Record { sequence: slot, subject: "r3.batch", payload: payload.clone() })
+    std.compress.gzip.compress(raw.view_of())
 }

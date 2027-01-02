@@ -47,7 +47,7 @@ priv fn dispatch(mut b: Broker, req: Request) -> Response
     if req.op == "info" { return Response { v: 1, status: "ok", head } }
     if req.op == "replay" {
         if req.start == 0 || req.start > head + 1 { return bad }
-        if !b.r.vote.epoch.is_empty() {
+        if clustered {
             let .Ok(rows) = try cold_page(b.r.dir,req.start) else {
                 return Response { v: 1, status: "unavailable", head }
             }
@@ -127,12 +127,12 @@ priv fn run_server(root: str, addr: std.sys.SocketAddr, bucket: str, group: str,
     defer lock.release()
     let clustered = !group.is_empty()
     if clustered != std.sys.Fs.exists("$root/r3.json")? { fail Corrupt {} }
-    let stream = if clustered && !bucket.is_empty() {
-        if std.sys.Fs.exists("$root/manifest.json")? { fail Corrupt {} }
-        Stream { root: root.clone(), bucket: bucket.clone(), state: Manifest { width: 1, segments: [], tail: [] } }
+    let stream = if clustered {
+        if std.sys.Fs.exists("$root/manifest.json")? != bucket.is_empty() { fail Corrupt {} }
+        voter_stream(root,bucket)
     } else if std.sys.Fs.exists("$root/manifest.json")? {
         recover_files(root, bucket)?
-    } else if clustered { fail Corrupt {} } else { create(root, bucket, 64)? }
+    } else { create(root, bucket, 64)? }
     // Reserve membership before checking the catalog generation. This
     // also excludes a concurrent offline quorum restore.
     let listener = std.sys.Net.listen(addr, .{})?
