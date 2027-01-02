@@ -450,7 +450,14 @@ test "S3 online pack retries lost CAS and refuses cleanup over a damaged body" {
         bucket.head = true
         bucket.fault = .Lost
         StorageLab.exchange(mut bucket)
-        let lost: Option<u64> = try compact(src)
+        let ready = std.sync.Channel.new<Packing>(1)
+        defer std.sync.Channel.release(move ready)
+        let wake = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move wake)
+        // A full channel must fall back to the standalone CAS.
+        assert ready.try_send(Packing { epoch: "old", last: 0, base: 0, digest: 0,
+            cleaning: false, packed: 0, directory: 0 }) is .Ok
+        let lost: Option<u64> = try compact(src,ready,wake,true)
         assert lost is .None
         let (head,_) = catalog(url,src.group)?
         assert head.packed==64 && head.cleaning
@@ -463,7 +470,7 @@ test "S3 online pack retries lost CAS and refuses cleanup over a damaged body" {
         data.bytes[0] ^= 1
         bucket.objects.insert(key.clone(),data.clone())
         StorageLab.exchange(mut bucket)
-        let refused: Option<u64> = try compact(src)
+        let refused: Option<u64> = try compact(src,ready,wake,false)
         assert refused is .None
         StorageLab.exchange(mut bucket)
         assert bucket.objects.get(first)?.bytes==original.bytes
@@ -474,7 +481,7 @@ test "S3 online pack retries lost CAS and refuses cleanup over a damaged body" {
         bucket.head = true
         bucket.fault = .Delay
         StorageLab.exchange(mut bucket)
-        let delayed: Option<u64> = try compact(src)
+        let delayed: Option<u64> = try compact(src,ready,wake,true)
         assert delayed is .None
         StorageLab.exchange(mut bucket)
         assert bucket.delayed.len()==1
@@ -497,7 +504,72 @@ test "S3 online pack retries lost CAS and refuses cleanup over a damaged body" {
         assert intact(boot.nodes[0],log)
         std.sys.Fs.create_dir("/restore")?
         provision_s3("/restore",src.group,url,true)?
-        let fenced: Option<u64> = try compact(src)
+        let fenced: Option<u64> = try compact(src,ready,wake,false)
         assert fenced is .None
+    }
+}
+
+test "S3 append can publish a verified pack before the worker fallback lands" {
+    provide { MemoryS3, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, MemoryPeers } {
+        std.sim.Env.seed(5)
+        let group = "1111,1112,1113"
+        let url = "http://sim"
+        std.sys.Fs.create_dir("/cluster")?
+        provision_s3("/cluster",group,url,false)?
+        let s = Schedule {}
+        open_voters(mut s)?
+        std.sim.Env.advance_ns(1000000000)
+        let log = Ledger {}
+        for id in 1..=65 {
+            assert turn(mut s,0,id)?
+            log.ack.push(id)
+            log.published.push(id)
+        }
+        let src = Source { group, bucket: url.clone(), committed: 65,
+            epoch: s.nodes[0].r.vote.epoch.clone(), path: s.nodes[0].r.dir.path.clone() }
+        let ready = std.sync.Channel.new<Packing>(1)
+        defer std.sync.Channel.release(move ready)
+        let wake = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move wake)
+        let bucket = Bucket {}
+        StorageLab.exchange(mut bucket)
+        bucket.head = true
+        bucket.fault = .Delay
+        StorageLab.exchange(mut bucket)
+        let delayed: Option<u64> = try compact(src,ready,wake,true)
+        assert delayed is .None
+        let assert .Ok(update) = ready.try_recv()
+        let (before,_) = catalog(url,src.group)?
+        assert before.packed==0 && !before.cleaning
+        let stale = update.clone()
+        stale.epoch = "different"
+        assert !install_packing(mut before,stale)
+        s.nodes[0].packing = .Some(update.clone())
+        assert turn(mut s,0,66)?
+        log.ack.push(66)
+        log.published.push(66)
+        StorageLab.exchange(mut bucket)
+        let old = bucket.delayed.pop()?
+        assert put(mut bucket,old)==412
+        StorageLab.exchange(mut bucket)
+        let (after,_) = catalog(url,src.group)?
+        assert after.last==66 && after.packed==64 && after.cleaning
+        assert !install_packing(mut after,update)
+        assert confirm_packing(src,update)?==0
+        StorageLab.exchange(mut bucket)
+        bucket.head = true
+        bucket.fault = .Delay
+        StorageLab.exchange(mut bucket)
+        let cleanup: Option<u64> = try compact(src,ready,wake,true)
+        assert cleanup is .None
+        let assert .Ok(clear) = ready.try_recv()
+        s.nodes[0].packing = .Some(clear.clone())
+        assert turn(mut s,0,67)?
+        log.ack.push(67)
+        log.published.push(67)
+        assert confirm_packing(src,clear)?==129
+        let (done,_) = catalog(url,src.group)?
+        assert done.last==67 && done.packed==64 && !done.cleaning
+        assert intact(s.nodes[0],log)
     }
 }

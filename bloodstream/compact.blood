@@ -48,11 +48,33 @@ priv struct Source {
     path: str,
 }
 
+// A worker can offer a transition to the next append. Only the metadata
+// crosses the channel. The worker still confirms publication against S3.
+priv struct Packing {
+    epoch: str,
+    last: u64,
+    base: u64,
+    digest: u32,
+    cleaning: bool,
+    packed: u64,
+    directory: u32,
+}
+
+priv fn install_packing(mut head: Catalog, update: Packing) -> bool {
+    if head.epoch!=update.epoch || head.last<update.last || head.packed!=update.base ||
+        head.directory!=update.digest || head.cleaning!=update.cleaning { return false }
+    head.version = 3
+    head.packed = update.packed
+    head.directory = update.directory
+    head.cleaning = !update.cleaning
+    true
+}
+
 // Only read completed rows from the local disposable index. They belong
 // to the same committed prefix for the entire lifetime of this voter.
 // Return the next eligible slot count, or zero to resume cleanup now.
-priv fn compact(src: Source) -> u64
-    needs { std.sys.Fs, http.Client } fails { std.sys.IoError, http.ClientError, Corrupt, std.json.Bad } {
+priv fn compact(src: Source, ready: std.sync.Channel<Packing>, wake: std.sync.Channel<bool>, busy: bool) -> u64
+    needs { std.sys.Fs, http.Client, std.sys.Clock } fails { std.sys.IoError, http.ClientError, Corrupt, std.json.Bad } {
     let (head,_) = catalog(src.bucket,src.group,2000)?
     if head.epoch!=src.epoch { fail Corrupt {} }
     let base = head.packed
@@ -71,32 +93,48 @@ priv fn compact(src: Source) -> u64
             let check = entry(d,base+i)?.checksum
             let resp = cold_get(slot_url(src.bucket,base+i,check),2000)?
             if !add_member(mut p,resp,base+i,check,link)? { break }
+            if busy { std.sys.Clock.sleep(.{ ns: 1000000 }) }
             link = check
         }
         seal_pack(src.bucket,mut head,p,boundary)?
     }
+    let update = Packing { epoch: src.epoch.clone(), last: head.last, base, digest, cleaning,
+        packed: head.packed, directory: head.directory }
+    if busy {
+        // A late wake is harmless. Only S3 can confirm the transition.
+        let _ = wake.try_recv()
+        if ready.try_send(update.clone()) is .Ok {
+            let _ = wake.recv_timeout(50000000)
+        }
+    }
+    confirm_packing(src,update)?
+}
+
+priv fn confirm_packing(src: Source, update: Packing) -> u64
+    needs { http.Client } fails { http.ClientError, Corrupt, std.json.Bad } {
     for _ in 0..4 {
         let (fresh,tag) = catalog(src.bucket,src.group,2000)?
-        if fresh.epoch!=src.epoch || fresh.packed!=base || fresh.directory!=digest ||
-            fresh.cleaning!=cleaning || fresh.last<head.last { fail Corrupt {} }
-        fresh.version = 3
-        fresh.packed = head.packed
-        fresh.directory = head.directory
-        fresh.cleaning = !cleaning
-        if swap_catalog(src.bucket,fresh,tag)? {
-            if cleaning { return base+65 }
-            return 0
+        let applied = fresh.epoch==src.epoch && fresh.last>=update.last &&
+            fresh.packed==update.packed && fresh.directory==update.directory && fresh.cleaning!=update.cleaning
+        if !applied {
+            if !install_packing(mut fresh,update) { fail Corrupt {} }
+            if !swap_catalog(src.bucket,fresh,tag)? { continue }
         }
+        if update.cleaning { return update.base+65 }
+        return 0
     }
     fail Corrupt {}
 }
 
-priv fn work(inbox: std.sync.Channel<Source>) needs { std.sys.Fs, http.Client, std.sys.Clock } {
+priv fn work(inbox: std.sync.Channel<Source>, ready: std.sync.Channel<Packing>, wake: std.sync.Channel<bool>) needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    let previous: u64 = 0
     let threshold: u64 = 0
     loop {
         let .Ok(src) = try inbox.recv() else { return }
+        let busy = src.committed>previous
+        previous = src.committed
         if src.committed<threshold { continue }
-        let result: Option<u64> = try compact(src)
+        let result: Option<u64> = try compact(src,ready,wake,busy)
         let .Some(next) = result else {
             std.sys.Clock.sleep(.{ ns: 250000000 })
             continue

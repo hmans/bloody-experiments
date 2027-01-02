@@ -108,6 +108,8 @@ priv fn seal_pack(bucket: str, mut head: Catalog, p: Pack, previous: u32)
 // Fixed input order also fixes the directory bytes across process restarts.
 priv fn add_member(mut p: Pack, resp: http.ClientResponse, slot: u64, check: u32, link: u32) -> bool
     fails { Corrupt, std.json.Bad } {
+    // The first excluded member will be verified in the next pack.
+    if p.entries.len()==12288 || p.bytes.len()+resp.bytes().len()>2097152 { return false }
     let (record,previous) = decode_slot(resp.bytes(),slot,check)?
     if previous!=link || record.payload.len()>900000 { fail Corrupt {} }
     let batch = std.json.decode<Vec<Write>>(record.payload)?
@@ -117,8 +119,7 @@ priv fn add_member(mut p: Pack, resp: http.ClientResponse, slot: u64, check: u32
         if item.subject.len()>256 || (try validate(item.subject,false)) is .Err { fail Corrupt {} }
         budget += item.subject.len()+8
     }
-    if p.entries.len()>0 && (p.entries.len()==12288 || p.bytes.len()+resp.bytes().len()>2097152 ||
-        p.budget+budget>1048576) {
+    if p.entries.len()>0 && p.budget+budget>1048576 {
         return false
     }
     p.budget += budget
