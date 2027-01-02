@@ -1,0 +1,290 @@
+namespace bloodstone
+
+priv fn submit_value(mut v: Voter, q: Request) -> Packet
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Error, std.sys.IoError } {
+    if !v.leader { return packet(v,"retry") }
+    if !valid(q) { return packet(v,"invalid") }
+    // A disconnected former leader must not stage new accepted work.
+    if !round_trip(mut v,"beat")?.majority { step_down(mut v); return packet(v,"retry") }
+    let old = duplicate(mut v.db,q) catch { Error.ReusedKey => return packet(v,"reused"), _ => ? }
+    if old is .Some(r) {
+        let reply = packet(v,"ok")
+        reply.last = r.last
+        return reply
+    }
+    let _ = check_heads(mut v.db,q) catch {
+        Conflict { id, actual } => {
+            let reply = packet(v,"conflict")
+            reply.last = actual
+            reply.signals = [id]
+            return reply
+        }
+        _ => ?
+    }
+    if !propose(mut v,q)? { return packet(v,"retry") }
+    let reply = packet(v,"ok")
+    reply.last = v.vote.tip.position
+    reply
+}
+
+priv fn handle_peer(mut v: Voter, req: Packet) -> Option<Packet>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Error, std.sys.IoError } {
+    if v.stopped || req.from_id>=3 || req.group!=v.vote.group { return .None }
+    guard(mut v.db)?
+    if req.op=="barrier" {
+        if !v.leader { return .Some(packet(v,"retry")) }
+        if !round_trip(mut v,"beat")?.majority { step_down(mut v); return .Some(packet(v,"retry")) }
+        return .Some(packet(v,"ok"))
+    }
+    if req.op=="submit" {
+        let .Some(q) = req.value else { return .None }
+        return .Some(submit_value(mut v,q)?)
+    }
+    .Some(peer(mut v,req)?)
+}
+
+priv fn release_voter(move shared: std.sync.Shared<std.sync.Mutex<Voter>>) needs { std.sys.Fs } {
+    shared.release_mutex_with { move voter =>
+        let Voter { db, .. } = move voter
+        close(move db)
+    }
+}
+
+priv linear struct Loop {
+    shared: std.sync.Shared<std.sync.Mutex<Voter>>, listener: std.os.Fd,
+}
+
+priv fn release_loop(move job: Loop) needs { std.sys.Net, std.sys.Fs } {
+    let Loop { shared, listener } = move job
+    std.sys.Net.close_quiet(move listener)
+    release_voter(move shared)
+}
+
+// Inbound votes have their own thread. The UI never waits for a
+// forwarded request while holding the voter mutex.
+priv fn serve_peers(job: Loop) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let active = std.sync.Shared.with_mutex(job.shared) { mut v =>
+            if v.db.poisoned { v.stopped = true }
+            if std.sys.Clock.now()>=v.deadline {
+                let healthy: Option<()> = try guard(mut v.db)
+                if healthy is .None { v.stopped = true }
+            }
+            if v.stopped { return false }
+            let done: Option<()> = try election(mut v)
+            if done is .None { v.stopped = true }
+            !v.stopped
+        }
+        if !active { return }
+        let fd = std.sys.Net.accept_nonblocking(job.listener) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Clock.sleep(.{ ns: 1000000 })
+                continue
+            }
+            _ => ?
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let .Ok(req) = try receive_peer(fd,std.sys.Clock.now()+200000000) else { continue }
+        let reply = std.sync.Shared.with_mutex(job.shared) { mut v =>
+            let result: Option<Option<Packet>> = try handle_peer(mut v,req)
+            let .Some(answer) = move result else { v.stopped = true; return Option.None<Packet> }
+            answer
+        }
+        if reply is .Some(out) && (try send_peer(fd,out,std.sys.Clock.now()+200000000)) is .Err { continue }
+    }
+}
+
+priv fn run_loop(move job: Loop) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    defer release_loop(move job)
+    let result = try serve_peers(job)
+    if result is .Ok(_) { return }
+    std.sync.Shared.with_mutex(job.shared) { mut v => v.stopped = true }
+}
+
+pub fn stop_node(move node: Node) needs { std.sys.Fs } {
+    let Node { shared, thread } = move node
+    if move thread is .Some(t) {
+        std.sync.Shared.with_mutex(shared) { mut v => v.stopped = true }
+        std.sys.Thread.join(move t)
+    }
+    release_voter(move shared)
+}
+
+pub fn standalone(root: str) -> Node needs { std.sys.Fs, std.sys.Threads } fails { Error, std.sys.IoError } {
+    let db = open(root)?
+    errdefer close(move db)
+    start_maintenance(mut db)?
+    let v = Voter { db: move db, vote: Ballot { group: "", id: 0 }, members: [] }
+    Node { shared: std.sync.Shared.new_mutex(move v), thread: .None }
+}
+
+pub fn join_cluster(root: str, members: Vec<std.sys.SocketAddr>, id: u64, generation: str) -> Node
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Threads } fails { Error, std.sys.IoError } {
+    let group = membership(members,id,generation)?
+    let db = open_store(root,false,true)?
+    let vote = {
+        errdefer close(move db)
+        load_vote(root,group,id)?
+    }
+    let v = Voter { db: move db, vote, members: members.clone() }
+    let listener = {
+        errdefer {
+            let Voter { db: store, .. } = move v
+            close(move store)
+        }
+        recover_voter(mut v)?
+        start_maintenance(mut v.db)?
+        step_down(mut v)
+        std.sys.Net.listen(members[id],.{})?
+    }
+    {
+        errdefer {
+            std.sys.Net.close_quiet(move listener)
+            let Voter { db: store, .. } = move v
+            close(move store)
+        }
+        std.sys.Net.set_nonblocking(listener,true)?
+    }
+    let shared = std.sync.Shared.new_mutex(move v)
+    let job = Loop { shared: shared.share(), listener }
+    match move std.sys.Thread.spawn(move job,{ move j => run_loop(move j) }) {
+        .Ok(t) => Node { shared, thread: .Some(move t) }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            release_loop(move arg)
+            release_voter(move shared)
+            fail error
+        }
+    }
+}
+
+pub fn node_head(node: Node) -> u64 fails { Error } {
+    std.sync.Shared.with_mutex(node.shared) { mut v =>
+        if v.stopped || v.db.poisoned { fail Error.Closed }
+        v.db.end.last
+    }
+}
+
+pub fn node_replay(node: Node, cursor: Cursor) -> Option<Batch> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    std.sync.Shared.with_mutex(node.shared) { mut v =>
+        if v.stopped { fail Error.Closed }
+        replay(mut v.db,cursor)?
+    }
+}
+
+// A successful barrier follows a fresh majority heartbeat and local
+// installation of that prefix. No leader lease or clock bound is assumed.
+pub fn read_barrier(node: Node) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Fs }
+    fails { Error, std.sys.IoError } {
+    if node.thread is .None { return node_head(node)? }
+    let (req,addr) = destination(node,"barrier")?
+    let reply = rpc(addr,req.ballot%3,req,600000000)?
+    if reply.op!="ok" { fail node_fault() }
+    std.sync.Shared.with_mutex(node.shared) { mut v =>
+        if v.stopped || v.db.poisoned || !known(v,reply.tip)? { fail node_fault() }
+        reply.tip.position
+    }
+}
+
+priv fn destination(node: Node, op: str) -> (Packet,std.sys.SocketAddr) fails { Error } {
+    std.sync.Shared.with_mutex(node.shared) { mut v =>
+        if v.stopped || v.db.poisoned || v.vote.promised==0 { fail Error.Closed }
+        (packet(v,op),v.members[v.vote.promised%3])
+    }
+}
+
+pub fn node_commit(node: Node, q: Request) -> Receipt
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Error, Conflict, std.sys.IoError } {
+    if !valid(q) { fail Error.Invalid }
+    if node.thread is .None {
+        return std.sync.Shared.with_mutex(node.shared) { mut v => commit(mut v.db,q)? }
+    }
+    let (req,addr) = destination(node,"submit")?
+    req.value = .Some(q.clone())
+    let reply = rpc(addr,req.ballot%3,req,900000000)?
+    if reply.op=="retry" { fail node_fault() }
+    let until = std.sys.Clock.now()+250000000
+    while node_head(node)?<reply.tip.position { pause_peer(until)? }
+    if reply.op=="conflict" && reply.signals.len()==1 {
+        fail Conflict { id: reply.signals[0].clone(), actual: reply.last }
+    }
+    if reply.op=="reused" { fail Error.ReusedKey }
+    if reply.op!="ok" || reply.last<q.events.len() || reply.last>reply.tip.position { fail node_fault() }
+    Receipt { first: reply.last-q.events.len()+1, last: reply.last }
+}
+
+/// Replace one small ephemeral lease per voter. Never enters BST1.
+pub fn node_signals(node: Node, local: str) -> Vec<str> needs { std.sys.Clock } {
+    std.sync.Shared.with_mutex(node.shared) { mut v =>
+        let me = v.vote.id
+        observe(mut v,me,local)
+        let out = live_signals(v)
+        out[me] = ""
+        out
+    }
+}
+
+priv fn by_key(mut db: Store, key: str) -> Option<Frame> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    guard(mut db)?
+    if !possible(db.keys,key) { return .None }
+    let link = db.keys.buckets[bucket(key).to_u64()]
+    while link!=0 {
+        let f = linked(mut db,link)?
+        if f.request.key==key { return .Some(move f) }
+        link = f.prior
+    }
+    .None
+}
+
+/// Resolve older idempotency keys at the caller's projection boundary.
+pub fn node_find(node: Node, key: str, through: u64) -> Option<Batch> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    std.sync.Shared.with_mutex(node.shared) { mut v =>
+        if v.stopped { fail Error.Closed }
+        let .Some(f) = by_key(mut v.db,key)? else { return Option.None<Batch> }
+        let next = Cursor { offset: f.end, last: receipt(f).last }
+        if next.last>through { return Option.None<Batch> }
+        Option.Some(Batch { key: key.clone(), next, records: records(f) })
+    }
+}
+
+/// Seek directly to a known transaction and walk prior events newest
+/// first. Release the voter mutex between loads so votes can interleave.
+pub fn node_before(node: Node, id: str, key: str, first: u64, limit: u64) -> Vec<Record> needs { std.sys.Fs }
+    fails { Error, std.sys.IoError } {
+    let h = std.sync.Shared.with_mutex(node.shared) { mut v =>
+        if v.stopped { fail Error.Closed }
+        let .Some(f) = by_key(mut v.db,key)? else { fail Error.Invalid }
+        if f.first!=first || !(f.request.events.any { e => e.id==id }) { fail Error.Invalid }
+        // Walk at most 16 BST1 links per lock, even across a long
+        // run of roster changes that only checked this room.
+        let cursor = history(mut v.db,id,true)?
+        cursor.link = prior_head(mut v.db,f,bucket(id))?
+        cursor
+    }
+    let out: Vec<Record> = []
+    while h.link!=0 && out.len()<limit {
+        let page = std.sync.Shared.with_mutex(node.shared) { mut v =>
+            if v.stopped { fail Error.Closed }
+            load_slice(mut v.db,mut h,16)?
+        }
+        for i in 0..page.len() {
+            let row = page[page.len()-1-i]
+            if out.len()<limit { out.push(row.clone()) }
+        }
+    }
+    out
+}
+
+/// Reconcile a lost acknowledgement with an exact committed request.
+/// The new leader recovers any inherited accept before serving barriers.
+pub fn resolve_commit(node: Node, q: Request) -> Option<Receipt> needs { std.sys.Clock, std.sys.Net, std.sys.Fs }
+    fails { Error, std.sys.IoError } {
+    let through = read_barrier(node)?
+    std.sync.Shared.with_mutex(node.shared) { mut v =>
+        if v.stopped { fail Error.Closed }
+        guard(mut v.db)?
+        let prior = duplicate(mut v.db,q)?
+        if prior is .Some(r) && r.last>through { fail node_fault() }
+        prior
+    }
+}

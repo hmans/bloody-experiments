@@ -1,0 +1,232 @@
+namespace bloodstone
+
+priv fn cached(root: str) -> bool needs { std.sys.Fs } {
+    let result: Option<Store> = try open_fast(root)
+    let .Some(db) = move result else { return false }
+    close(move db)
+    true
+}
+
+test "stone checkpoint restores offsets, validates suffix and repairs a torn final frame" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/db")?
+        let path = "/db/bloodstone.log"
+        let cut: u64 = 0
+        {
+            let db = open_fast("/db")?
+            defer close(move db)
+            assert restored_position(db)==0
+            let _ = commit(mut db,sample(0))?
+            checkpoint(mut db)?
+            let _ = commit(mut db,sample(1))?
+            cut = db.end.offset
+            let _ = commit(mut db,sample(2))?
+            std.sys.Fs.truncate(db.fd,cut+35)?
+        }
+        {
+            let db = open_fast("/db")?
+            defer close(move db)
+            assert restored_position(db)==3 && db.end.offset==cut
+            assert revision(mut db,"a")?==4 && load_all(mut db,"b",2)?.len()==2
+            assert commit(mut db,sample(0))?.first==1
+            assert commit(mut db,sample(1))?.last==6
+            assert commit(mut db,sample(2))?.first==7
+        }
+        let bytes = std.sys.Fs.read(path)?
+        bytes[cut+32] ^= 1
+        std.sys.Fs.write(path,bytes)?
+        assert !cached("/db") && !can_open()
+        assert std.sys.Fs.read(path)?==bytes
+    }
+}
+
+test "stone checkpoint cache corruption and foreign or interrupted publication rebuild safely" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/db")?
+        std.sys.Fs.create_dir("/other")?
+        let path = "/db/bloodstone.idx"
+        {
+            let db = open("/db")?
+            defer close(move db)
+            let _ = commit(mut db,sample(0))?
+            checkpoint(mut db)?
+        }
+        let good = std.sys.Fs.read(path)?
+        std.sys.Fs.write("$path.next",good[0..100].to_vec())?
+        {
+            let db = open_fast("/db")?
+            defer close(move db)
+            assert restored_position(db)==3
+            checkpoint(mut db)?
+        }
+        for i in [0u64,28u64,500u64,good.len()-1] {
+            good[i] ^= 1
+            std.sys.Fs.write(path,good)?
+            good[i] ^= 1
+            let db = open_fast("/db")?
+            defer close(move db)
+            assert restored_position(db)==0 && commit(mut db,sample(0))?.last==3
+            assert revision(mut db,"a")?==2
+        }
+        std.sys.Fs.write(path,good[0..100].to_vec())?
+        {
+            let db = open_fast("/db")?
+            defer close(move db)
+            assert restored_position(db)==0 && revision(mut db,"b")?==1
+        }
+        {
+            let other = open("/other")?
+            defer close(move other)
+            let _ = commit(mut other,sample(0))?
+        }
+        std.sys.Fs.write("/other/bloodstone.idx",good)?
+        let db = open_fast("/other")?
+        defer close(move db)
+        assert restored_position(db)==0 && commit(mut db,sample(1))?.last==6
+    }
+}
+
+test "stone checkpoint rejects loss of a durable prefix" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/db")?
+        {
+            let db = open("/db")?
+            defer close(move db)
+            let _ = commit(mut db,sample(0))?
+            let cut = db.end.offset
+            let _ = commit(mut db,sample(1))?
+            checkpoint(mut db)?
+            std.sys.Fs.truncate(db.fd,cut)?
+        }
+        assert !cached("/db")
+    }
+}
+
+test "stone interrupted checkpoint cannot replace a durable index" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(193)
+        std.sys.Fs.create_dir("/db")?
+        {
+            let db = open("/db")?
+            defer close(move db)
+            let _ = commit(mut db,sample(0))?
+            checkpoint(mut db)?
+            let _ = commit(mut db,sample(1))?
+            // The old sidecar fits, but staging the replacement will run out of space.
+            std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 6000000 })
+            let done: Option<()> = try checkpoint(mut db)
+            assert done is .None && db.poisoned
+            assert rejected(mut db,sample(2))
+        }
+        std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        std.sim.Env.disk_crash()
+        let db = open_fast("/db")?
+        defer close(move db)
+        assert restored_position(db)==3 && revision(mut db,"a")?==4
+        assert commit(mut db,sample(1))?.last==6
+    }
+}
+
+test "stone growth rebuild preserves key links and revisions" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/db")?
+        {
+            let db = open("/db")?
+            defer close(move db)
+            let _ = commit_group(mut db,[sample(0),sample(1)])?
+            assert !large_history(2147483647) && large_history(2147483648)
+            prepare_indexes(mut db,true)?
+            assert db.keys.words==2097152 && db.heads.words==2097152
+            assert commit(mut db,sample(0))?.first==1 && revision(mut db,"a")?==4
+            assert commit(mut db,sample(2))?.last==9
+            checkpoint(mut db)?
+        }
+        let after = open_fast("/db")?
+        defer close(move after)
+        assert restored_position(after)==9 && after.heads.words==2097152
+        assert revision(mut after,"a")?==6 && commit(mut after,sample(1))?.last==6
+    }
+}
+
+test "stone fast open explicitly trusts interiors but strict open checks them" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/db")?
+        {
+            let db = open("/db")?
+            defer close(move db)
+            let _ = commit(mut db,sample(0))?
+            let interior = db.end.offset
+            let _ = commit_group(mut db,[sample(1),sample(2)])?
+            checkpoint(mut db)?
+            let _ = commit(mut db,sample(3))?
+            // The fourth request links directly to the intact third frame.
+            assert std.sys.Fs.write_at(db.fd,interior,b"BROK")?==4
+        }
+        assert !can_open()
+        let db = open_fast("/db")?
+        defer close(move db)
+        assert restored_position(db)==9
+        let .Some(first) = replay(mut db,start())? else { assert false; return }
+        let result: Option<Option<Batch>> = try replay(mut db,first.next)
+        assert result is .None && db.poisoned
+    }
+}
+
+test "stone interrupted rename preserves a recoverable checkpoint" {
+    for renamed in [false,true] {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+            std.sim.Env.seed(193)
+            std.sys.Fs.create_dir("/db")?
+            {
+                let db = open("/db")?
+                defer close(move db)
+                let _ = commit(mut db,sample(0))?
+                checkpoint(mut db)?
+                let _ = commit(mut db,sample(1))?
+                let path = "/db/bloodstone.idx"
+                stage_cache(db,"$path.next",cache_header(db)?)?
+                if renamed { std.sys.Fs.rename("$path.next",path)? }
+                // Crash before the directory sync in either case.
+            }
+            std.sim.Env.disk_crash()
+            let db = open_fast("/db")?
+            defer close(move db)
+            assert revision(mut db,"a")?==4 && commit(mut db,sample(1))?.last==6
+        }
+    }
+}
+
+test "stone fast open checks boundary frames despite a suffix and refuses an orphan" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/db")?
+        let path = "/db/bloodstone.log"
+        {
+            let db = open("/db")?
+            defer close(move db)
+            let _ = commit(mut db,sample(0))?
+            checkpoint(mut db)?
+            let _ = commit(mut db,sample(1))?
+            assert std.sys.Fs.write_at(db.fd,0,b"BROK")?==4
+        }
+        let bytes = std.sys.Fs.read(path)?
+        assert !cached("/db") && std.sys.Fs.read(path)?==bytes
+        std.sys.Fs.remove(path)?
+        assert !cached("/db") && !can_open() && !std.sys.Fs.exists(path)?
+    }
+}
+
+test "stone fast open checks the final checkpointed frame independently" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/db")?
+        {
+            let db = open("/db")?
+            defer close(move db)
+            let _ = commit_group(mut db,[sample(0),sample(1)])?
+            checkpoint(mut db)?
+            let last = db.last_frame
+            let _ = commit(mut db,sample(2))?
+            assert std.sys.Fs.write_at(db.fd,last,b"BROK")?==4
+        }
+        assert !cached("/db")
+    }
+}

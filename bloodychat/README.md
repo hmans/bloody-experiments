@@ -1,5 +1,11 @@
 # BloodyChat
 
+Run `./chat` for standalone or `./chat 3` for three independent web replicas
+with embedded Bloodstone. See [the launch and failover guide](CLUSTER.md)
+for persistence, read and write guarantees, and browser tests.
+
+## Earlier Bloodstream modes
+
 See [the two-process demo](../README.md) to run Bloodstream as a standalone server.
 
 A single-process Blood chat server with an embedded Bloodstream event stream.

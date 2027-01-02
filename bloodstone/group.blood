@@ -1,0 +1,167 @@
+namespace bloodstone
+
+pub enum Outcome {
+    Accepted(Receipt),
+    Stale(Conflict),
+    Rejected(Error),
+}
+
+priv fn attempt(mut db: Store, q: Request) -> Outcome
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let r = append(mut db,q) catch {
+        Conflict { id, actual } => return .Stale(Conflict { id, actual }),
+        Error.Invalid => return .Rejected(.Invalid),
+        Error.Limit => return .Rejected(.Limit),
+        Error.ReusedKey => return .Rejected(.ReusedKey),
+        _ => ?
+    }
+    .Accepted(r)
+}
+
+pub fn commit_group(mut db: Store, requests: Vec<Request>) -> Vec<Outcome>
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if requests.len()>64 { fail Error.Limit }
+    guard(mut db)?
+    let offset = db.end.offset
+    let results: Vec<Outcome> = []
+    for q in requests { results.push(attempt(mut db,q)?) }
+    flush(mut db,offset) { _ => }?
+    results
+}
+
+priv linear struct Reservation { permits: std.sync.Shared<std.sync.Semaphore>, size: u64 }
+priv linear struct Pending { request: Request, reply: std.sync.Sink<Outcome>, reservation: Reservation }
+
+priv fn reserve(bytes: std.sync.Shared<std.sync.Semaphore>, size: u64) -> Reservation fails { Error } {
+    // Semaphore.acquire ignores native scope cancellation. Use the
+    // lock-free path first and only poll cancellation under byte pressure.
+    if !bytes.with({ permits => permits.try_acquire(size) }) {
+        loop {
+            if std.tasks.scope_cancelled() { fail Error.Closed }
+            if bytes.with({ permits => permits.acquire_timeout(size,.{ ns: 10000000 }) }) { break }
+        }
+    }
+    Reservation { permits: bytes.share(), size }
+}
+
+priv fn refund(move reservation: Reservation) {
+    let Reservation { permits, size } = move reservation
+    permits.with { sem => sem.release(size) }
+    std.sync.Shared.release(move permits)
+}
+pub linear struct Queue {
+    priv inbox: std.sync.Channel<Pending>,
+    priv bytes: std.sync.Shared<std.sync.Semaphore>,
+    priv limit: u64,
+}
+pub linear struct Client {
+    priv sink: std.sync.Sink<Pending>,
+    priv bytes: std.sync.Shared<std.sync.Semaphore>,
+    priv limit: u64,
+}
+@derive(Copy)
+pub struct Stats { pub groups: u64, pub syncs: u64, pub requests: u64 }
+
+/// Limit buffered requests independently of group size. Never use a
+/// zero-capacity channel, which would disable backpressure.
+pub fn queue(capacity: u64 = 32, byte_limit: u64 = 8388608) -> Queue {
+    let slots = if capacity==0 { 1 } else if capacity>64 { 64 } else { capacity }
+    Queue { inbox: std.sync.Channel.new<Pending>(slots),
+        bytes: std.sync.Shared.new(std.sync.Semaphore.new(byte_limit)), limit: byte_limit }
+}
+pub fn client(queue: Queue) -> Client { Client { sink: queue.inbox.sink(), bytes: queue.bytes.share(), limit: queue.limit } }
+pub fn release(move c: Client) {
+    let Client { sink, bytes, .. } = move c
+    std.sync.Shared.release(move bytes)
+    std.sync.Sink.release(move sink)
+}
+
+priv fn abandon(move job: Pending) {
+    let Pending { reply, reservation, .. } = move job
+    refund(move reservation)
+    std.sync.Sink.release(move reply)
+}
+
+pub fn shutdown(move queue: Queue) {
+    let Queue { inbox, bytes, .. } = move queue
+    std.sync.Shared.release(move bytes)
+    inbox.close_drain { move job => abandon(move job) }
+}
+
+/// Blocks on a full queue. Closed means the outcome is unknown.
+pub fn submit(c: Client, move request: Request) -> Outcome fails { Error } {
+    let size = request_bytes(request)
+    if size==0 { return .Rejected(.Invalid) }
+    if size>c.limit { return .Rejected(.Limit) }
+    // The reservation travels with the request even if the submitting
+    // task is cancelled. Only processing or abandoning it frees the bytes.
+    let reservation = reserve(c.bytes,size)?
+    let ch = std.sync.Channel.new<Outcome>(1)
+    defer std.sync.Channel.release(move ch)
+    match move c.sink.send(Pending { request: move request, reply: ch.sink(), reservation: move reservation }) {
+        .Ok(_) => {}
+        .Err(reason) => {
+            match move reason {
+                .Closed { item } => abandon(move item)
+                .Full { item } => abandon(move item)
+            }
+            fail Error.Closed
+        }
+    }
+    ch.recv() catch { _ => fail Error.Closed }
+}
+
+priv linear struct Reply { sink: std.sync.Sink<Outcome>, result: Outcome }
+
+priv fn deliver(move replies: Vec<Reply>, ok: bool) {
+    replies.drain_with { move response =>
+        let Reply { sink, result } = move response
+        if ok { let _ = sink.try_send(move result) }
+        std.sync.Sink.release(move sink)
+    }
+}
+
+/// Run on the store owner until the last client releases its sink.
+/// The hook runs once per real sync, for latency injection and instrumentation.
+pub fn serve(mut db: Store, move queue: Queue, limit: u64, before_sync: () -> () from { before_sync }) -> Stats
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    serve_observed(mut db,move queue,limit,{ => before_sync() },{ _ => })?
+}
+
+/// Instrument automatic publication independently of journal sync time.
+/// The observer sees true before staging and false after a nonfatal return.
+pub fn serve_observed(mut db: Store, move queue: Queue, limit: u64,
+    before_sync: () -> () from { before_sync }, publishing: bool -> () from { publishing }) -> Stats
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    defer shutdown(move queue)
+    if limit==0 || limit>64 { fail Error.Limit }
+    // A channel with no sinks ever minted would stay open forever.
+    release(client(queue))
+    let stats = Stats { groups: 0, syncs: 0, requests: 0 }
+    loop {
+        let .Ok(first) = move try queue.inbox.recv() else { return stats }
+        let replies = Vec.new_linear<Reply>()
+        errdefer deliver(move replies,false)
+        let next = move first
+        let offset = db.end.offset
+        loop {
+            let Pending { request, reply, reservation } = move next
+            defer refund(move reservation)
+            errdefer std.sync.Sink.release(move reply)
+            if replies.is_empty() { guard(mut db)? }
+            let result = attempt(mut db,request)?
+            replies.push_linear(Reply { sink: move reply, result })
+            if replies.len()>=limit || db.end.offset-offset>=2097152 { break }
+            let .Ok(job) = move queue.inbox.try_recv() else { break }
+            next = move job
+        }
+        if db.end.offset!=offset {
+            before_sync()
+            flush(mut db,offset) { active => publishing(active) }?
+            stats.syncs += 1
+        }
+        stats.groups += 1
+        stats.requests += replies.len()
+        deliver(move replies,true)
+    }
+}

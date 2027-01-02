@@ -30,6 +30,7 @@ priv struct Command {
     room: str,
     actor: str,
     expected: u64 = 0,
+    author: str = "",
     body: str = "",
     id: str = "",
 }
@@ -42,9 +43,11 @@ priv struct Room {
     revision: u64 = 0,
     members: Vec<str> = [],
     messages: Vec<Message> = [],
+    more: bool = false,
 }
 
 priv struct Chat {
+    node_mode: bool = false,
     cursor: u64 = 0,
     uncertain: bool = false,
     rooms: Map<str, Room> = Map.new(),
@@ -74,7 +77,14 @@ priv fn apply_entry(mut chat: Chat, item: bloodstream.Entry<Fact>) {
     let name = item.event.room
     // Keep creation order stable for room lists and WebSocket snapshots.
     let index = chat.rooms.ensure_str(name, Room {})
-    chat.rooms.with_value_mut(index, |mut room: Room| { project(mut room, item) })
+    let bounded = chat.node_mode
+    chat.rooms.with_value_mut(index, |mut room: Room| {
+        project(mut room,item)
+        if bounded && room.messages.len()>128 {
+            room.messages.drop_front(1)
+            room.more = true
+        }
+    })
     chat.cursor = item.sequence
 }
 
@@ -176,6 +186,17 @@ priv fn refresh(mut hub: Hub) needs { Journal, std.sys.Net } fails { std.sys.IoE
 priv fn execute(mut hub: Hub, cmd: Command) -> str
     needs { Journal, std.sys.Net } fails { std.sys.IoError } {
     refresh(mut hub)?
+    if hub.chat.node_mode && token(cmd.room) && token(cmd.actor) && member(hub.chat,cmd.room,cmd.actor) {
+        if cmd.op=="earlier" {
+            if !token(cmd.author) || !token(cmd.id) || cmd.expected>hub.chat.cursor { return reply("invalid",0) }
+            return Journal.earlier(cmd.room,"post/${cmd.room}/${cmd.author}/${cmd.id}",cmd.expected)?
+        }
+        if cmd.op=="post" && token(cmd.id) && hub.chat.rooms.get_view(cmd.room) is .Some(room) && room.more {
+            if Journal.original("post/${cmd.room}/${cmd.actor}/${cmd.id}",hub.chat.cursor)? is .Some(body) {
+                return reply(if body==cmd.body { "duplicate" } else { "id_reused" },room.revision)
+            }
+        }
+    }
     let batch: Vec<Fact> = []
     let answer = decide(hub.chat, cmd, mut batch)
     if !answer.is_empty() { return answer }

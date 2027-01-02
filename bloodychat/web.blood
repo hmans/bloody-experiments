@@ -5,7 +5,7 @@ namespace bloodychat
 // The room CAS fences even an earlier attempt still in flight.
 priv fn web_command(mut hub: Hub, cmd: Command) -> http.Response needs { Journal, std.sys.Net, std.sys.Clock } {
     let recover = hub.bus.link.seeds.len() == 3 && cmd.op == "post" && token(cmd.id)
-    if hub.chat.uncertain && (!recover || hub.exhausted) { return http.Response.status(503) }
+    if !hub.chat.node_mode && hub.chat.uncertain && (!recover || hub.exhausted) { return http.Response.status(503) }
     let until = if recover { std.sys.Clock.now()+4500000000 } else { 0 }
     if recover { Journal.limit(until) }
     defer { if recover { Journal.limit(0) } }
@@ -20,7 +20,7 @@ priv fn web_command(mut hub: Hub, cmd: Command) -> http.Response needs { Journal
             return http.Response.text(200,body).with_content_type("application/json")
         }
         if !recover || std.sys.Clock.now()+50000000 >= until { break }
-        maintain(mut hub)
+        if !hub.chat.node_mode || !hub.chat.uncertain { maintain(mut hub) }
         std.sys.Clock.sleep(.{ ns: 40000000 })
         if std.sys.Clock.now() >= until { break }
         retry = true
@@ -66,9 +66,10 @@ priv layer Site(move initial: Chat, move authority: str, move seeds: Vec<std.sys
     }
     fn on_tick(_now: u64) -> http.TickAction {
         if state.with(|mut h: Hub| -> bool {
-            if (try refresh(mut h)) is .Err && seeds.len() != 3 { return true }
+            if !Journal.healthy() || ((try refresh(mut h)) is .Err && seeds.len() != 3) { return true }
+            availability(mut h)
             if !h.chat.uncertain { h.exhausted = false }
-            maintain(mut h)
+            if !h.chat.node_mode || !h.chat.uncertain { maintain(mut h) }
             false
         }) { return .Stop }
         .Continue

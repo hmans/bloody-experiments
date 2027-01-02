@@ -1,0 +1,160 @@
+namespace bloodstone
+
+// Fixed-membership R3, adapted from bloodstream/replica.blood. A slot
+// is exactly one BST1 transaction, including all read-only expectations.
+// Only promises and the open accept live outside the chosen journal.
+@derive(std.Json, std.Eq, Copy)
+priv struct Tip { slots: u64 = 0, bytes: u64 = 0, position: u64 = 0, tag: u64 = 0 }
+
+@derive(std.Json)
+priv struct Ballot {
+    group: str, id: u64, promised: u64 = 0, accepted: u64 = 0,
+    tip: Tip = Tip {}, value: Option<Request> = .None,
+}
+
+@derive(std.Json)
+priv struct Packet {
+    group: str, op: str, from_id: u64, ballot: u64 = 0, accepted: u64 = 0,
+    tip: Tip = Tip {}, value: Option<Request> = .None, last: u64 = 0,
+    signals: Vec<str> = [],
+}
+
+priv linear struct Voter {
+    db: Store, vote: Ballot, members: Vec<std.sys.SocketAddr>, leader: bool = false,
+    deadline: u64 = 0, repairing: bool = false, seen: u64 = 0, stopped: bool = false,
+    signals: Vec<str> = ["","",""], expires: Vec<u64> = [0,0,0],
+}
+
+pub linear struct Node {
+    priv shared: std.sync.Shared<std.sync.Mutex<Voter>>,
+    priv thread: Option<std.sys.Thread<()>>,
+}
+
+priv fn node_fault() -> std.sys.IoError {
+    std.sys.IoError { kind: .Invalid, path: "Bloodstone replica" }
+}
+
+priv fn membership(members: Vec<std.sys.SocketAddr>, id: u64, generation: str) -> str fails { Error } {
+    if members.len()!=3 || id>=3 || generation.len()<16 || generation.len()>128 { fail Error.Invalid }
+    let group = "BST-R3-1/$generation"
+    for i in 0..3 {
+        if members[i].port()==0 || members[i]==members[(i+1)%3] { fail Error.Invalid }
+        group = "$group/${members[i].text()}"
+    }
+    group
+}
+
+priv fn save_vote(root: str, vote: Ballot) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(std.json.encode(vote))
+    buf.push_u32_le(std.hash.crc32c(buf.view_of()))
+    std.sys.Fs.write_durable("$root/bloodstone.vote",buf.view_of(),.Stable)?
+}
+
+/// Provision all three empty directories once. Never reset a lost voter.
+pub fn provision(root: str, peers: Vec<std.sys.SocketAddr>, id: u64, generation: str)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let group = membership(peers,id,generation)?
+    if !std.sys.Fs.list(root)?.is_empty() { fail Error.Invalid }
+    let db = open(root)?
+    defer close(move db)
+    if db.end.offset!=0 { fail Error.Invalid }
+    // A crash during initialization must leave a failed closed voter.
+    let marker = std.sys.Fs.open("$root/bloodstone.vote",.CreateNew)?
+    std.sys.Fs.close(move marker)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+    save_vote(root,Ballot { group, id })?
+}
+
+priv fn load_vote(root: str, group: str, id: u64) -> Ballot needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$root/bloodstone.vote",8388608)?
+    if bytes.len()<4 { fail Error.Corrupt }
+    let n = bytes.len()-4
+    let body = bytes.view_of()[0..n]
+    if std.hash.crc32c(body)!=std.bytes.load_u32_le(bytes.view_of(),n) { fail Error.Corrupt }
+    let .Ok(v) = try std.json.decode_bytes<Ballot>(body) else { fail Error.Corrupt }
+    if v.group!=group || v.id!=id || v.accepted>v.promised || (v.accepted==0)!=v.value.is_none() ||
+        v.promised>9000000000000000000 { fail Error.Corrupt }
+    v.clone()
+}
+
+priv fn advance(db: Store, prior: Tip, f: Frame) -> Tip needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read_exact_at(db.fd,prior.bytes,f.end-prior.bytes)?
+    Tip { slots: prior.slots+1, bytes: f.end, position: receipt(f).last, tag: std.hash.xxh64(raw,prior.tag) }
+}
+
+// Derived, rebuilt on each open. Peers never select arbitrary offsets:
+// repair is authorized only at a matching local prefix boundary.
+priv fn remember_tip(root: str, tip: Tip) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("$root/bloodstone.tips",.ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let row = std.bytes.Bytes.new()
+    row.push_u64_le(tip.bytes)
+    row.push_u64_le(tip.position)
+    row.push_u64_le(tip.tag)
+    if std.sys.Fs.write_at(fd,tip.slots*24,row.view_of())?!=24 { fail node_fault() }
+}
+
+priv fn known(v: Voter, tip: Tip) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if tip.slots>=v.vote.tip.slots { return tip==v.vote.tip }
+    let fd = std.sys.Fs.open("${v.db.root}/bloodstone.tips",.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let row = std.sys.Fs.read_exact_at(fd,tip.slots*24,24)?
+    std.bytes.load_u64_le(row,0)==tip.bytes && std.bytes.load_u64_le(row,8)==tip.position &&
+        std.bytes.load_u64_le(row,16)==tip.tag
+}
+
+// A voter checks the full request before accepting. A key replay is
+// handled at proposal ingress and can never create another slot.
+priv fn check_value(mut db: Store, q: Request) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if !valid(q) || request_bytes(q)>std.sys.MAX_FILE_LEN-db.end.offset { return false }
+    if duplicate(mut db,q)? is .Some(_) { return false }
+    let _ = check_heads(mut db,q) catch { Conflict => return false, _ => ? }
+    true
+}
+
+priv fn recover_voter(mut v: Voter) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let path = "${v.db.root}/bloodstone.tips"
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    std.sys.Fs.close(std.sys.Fs.open(path,.CreateNew)?)?
+    let tip = Tip {}
+    remember_tip(v.db.root,tip)?
+    while tip.bytes<v.vote.tip.bytes {
+        let .Some(f) = read_frame(v.db.fd,tip.bytes,v.db.end.offset,tip.position+1)? else { fail Error.Corrupt }
+        tip = advance(v.db,tip,f)?
+        remember_tip(v.db.root,tip)?
+    }
+    if tip!=v.vote.tip { fail Error.Corrupt }
+    if tip.bytes<v.db.end.offset {
+        // Crash after BST1 sync and before retiring the stable accept.
+        let .Some(q) = v.vote.value else { fail Error.Corrupt }
+        let .Some(f) = read_frame(v.db.fd,tip.bytes,v.db.end.offset,tip.position+1)? else { fail Error.Corrupt }
+        if f.request!=q || f.end!=v.db.end.offset { fail Error.Corrupt }
+        v.vote.tip = advance(v.db,tip,f)?
+        remember_tip(v.db.root,v.vote.tip)?
+        v.vote.accepted = 0
+        v.vote.value = .None
+        save_vote(v.db.root,v.vote)?
+    } else if v.vote.value is .Some(q) && !check_value(mut v.db,q)? { fail Error.Corrupt }
+}
+
+priv fn accept_request(mut v: Voter, q: Request) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !check_value(mut v.db,q)? { fail Error.Corrupt }
+    v.vote.accepted = v.vote.promised
+    v.vote.value = .Some(q.clone())
+    save_vote(v.db.root,v.vote)?
+}
+
+priv fn learn(mut v: Voter, q: Request) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    // A repair can supersede an older minority accept. Make the actual
+    // value recoverable before starting its append in either case.
+    if v.vote.value!=.Some(q.clone()) { accept_request(mut v,q)? }
+    let r = commit(mut v.db,q) catch { Conflict => fail Error.Corrupt, _ => ? }
+    if r.first!=v.vote.tip.position+1 { fail Error.Corrupt }
+    let .Some(f) = read_frame(v.db.fd,v.vote.tip.bytes,v.db.end.offset,r.first)? else { fail Error.Corrupt }
+    v.vote.tip = advance(v.db,v.vote.tip,f)?
+    remember_tip(v.db.root,v.vote.tip)?
+    v.vote.value = .None
+    v.vote.accepted = 0
+    save_vote(v.db.root,v.vote)?
+}

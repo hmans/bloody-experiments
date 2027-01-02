@@ -19,7 +19,7 @@ priv linear struct Peer {
     closing: bool = false,
 }
 
-priv linear struct Hub { chat: Chat, peers: Vec<Peer>, bus: Bus, exhausted: bool = false }
+priv linear struct Hub { chat: Chat, peers: Vec<Peer>, bus: Bus, exhausted: bool = false, paused: bool = false }
 
 priv fn close_peer(move p: Peer) needs { std.sys.Net } {
     let Peer { fd, rx, tx, watch, connected, last_seen, last_ping, typing_until, visible, closing } = move p
@@ -191,7 +191,7 @@ priv fn pump(mut p: Peer, chat: Chat, now: u64) -> bool needs { std.sys.Net } {
     !p.closing || !p.tx.is_empty()
 }
 
-priv fn maintain(mut hub: Hub) needs { std.sys.Net, std.sys.Clock } {
+priv fn maintain(mut hub: Hub) needs { Journal, std.sys.Net, std.sys.Clock } {
     let now = std.sys.Clock.now()
     let i: u64 = 0
     while i < hub.peers.len() {
@@ -204,4 +204,26 @@ priv fn maintain(mut hub: Hub) needs { std.sys.Net, std.sys.Clock } {
         }
     }
     presence(mut hub,now)
+}
+
+// Keep established subscriptions during a short election. Do not serve
+// a snapshot or process a new watch until membership is current again.
+priv fn availability(mut hub: Hub) needs { std.sys.Net } {
+    if !hub.chat.node_mode { return }
+    if hub.paused==hub.chat.uncertain {
+        // Normal pumping is suspended. Retry partial writes without
+        // consuming any subscription or typing input.
+        if hub.paused {
+            for i in 0..hub.peers.len() { flush(mut hub.peers[i]) }
+        }
+        return
+    }
+    hub.paused = hub.chat.uncertain
+    let notice = if hub.paused { "{\"available\":false}" } else { "{\"available\":true}" }
+    for i in 0..hub.peers.len() {
+        if hub.peers[i].watch is .None { continue }
+        hub.peers[i].visible = ""
+        queue(mut hub.peers[i],notice)
+        flush(mut hub.peers[i])
+    }
 }

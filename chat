@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+cd -P "$(dirname "$0")"
+if [ ! -x bin/bloodychat-node ] || [ "${REBUILD:-0}" = 1 ]; then
+  ./setup.sh --blood-only
+  (cd bloodychat/ui && npm ci && npm run build)
+  mkdir -p bin
+  .context/.blood/bin/blood build bloodychat.app.main --release -o bin/bloodychat-node
+fi
+exec python3 bloodychat/run.py "$@"

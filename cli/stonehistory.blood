@@ -1,0 +1,593 @@
+namespace bloodstreamcli.stonehistory
+
+@derive(Copy)
+priv struct Wrong {}
+
+priv fn seed(i: u64, size: u64 = 10000) -> bloodstone.Request {
+    let id = "stream/$i"
+    bloodstone.Request { key: "seed/$i", expected: [bloodstone.Expect { id: id.clone(), revision: 0 }],
+        events: [bloodstone.Event { id, kind: "Created", payload: Vec.filled(size,(i%251).to_u8()) }] }
+}
+
+priv fn build(mut db: bloodstone.Store, n: u64, first: u64 = 0) needs { std.sys.Fs }
+    fails { std.sys.IoError, bloodstone.Error, Wrong } {
+    let i = first
+    while i<n {
+        let group: Vec<bloodstone.Request> = []
+        while i<n && group.len()<64 {
+            group.push(seed(i))
+            i += 1
+        }
+        let rows = bloodstone.commit_group(mut db,group)?
+        for j in 0..rows.len() {
+            let .Accepted(r) = rows[j] else { fail Wrong {} }
+            if r.first!=i-rows.len()+j+1 || r.last!=r.first { fail Wrong {} }
+        }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, bloodstone.Error, bloodstone.Conflict, Wrong, std.Malformed, std.Overflow } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let args = std.os.args()
+        if args.len()!=3 { fail Wrong {} }
+        let n = std.text.parse_u64(args[2])?
+        let mode = args[1]
+        let overflow = mode=="overflow" || mode=="overflow-verify"
+        let tuned = overflow || mode=="tuned" || mode=="tuned-verify"
+        let lifecycle = mode=="cancel-build" || mode=="cancel" || mode=="abort" || mode=="deferred" || mode=="fault"
+        let fast = mode=="new-room" || mode=="new-room-verify" || lifecycle || mode=="room" || mode=="room-verify" || tuned || mode=="grow-verify" || mode=="maintenance" || mode=="maint-verify" || mode=="grow" || mode=="catchup" || mode=="auto" || mode=="auto-verify" || mode=="index" || mode=="paired" || mode=="random" || mode=="fast" || mode=="scale-write" || mode=="scale-verify"
+        let size: u64 = if mode=="dense" || fast { 4000 } else { 10000 }
+        let extended = args[1]=="sustain" || args[1]=="extended"
+        let minimum: u64 = if extended { 961 } else { 769 }
+        if n<minimum { fail Wrong {} }
+        let before = std.sys.Clock.now()
+        let db = if fast { bloodstone.open_fast(args[0])? } else { bloodstone.open(args[0])? }
+        defer bloodstone.close(move db)
+        std.sys.Stdio.write_out("open ${std.sys.Clock.now()-before}\n")?
+        let t = std.sys.Clock.now()
+        let extra = n/1000*6
+        if lifecycle {
+            bloodstone.start_maintenance(mut db,1,0)?
+            let duplicate: Option<()> = try bloodstone.start_maintenance(mut db)
+            let manual: Option<()> = try bloodstone.checkpoint(mut db)
+            let rebuild: Option<()> = try bloodstone.build_lookup(mut db)
+            if duplicate is .Some(_) || manual is .Some(_) || rebuild is .Some(_) { fail Wrong {} }
+            if mode=="abort" { return }
+            if mode=="cancel" || mode=="cancel-build" {
+                if mode=="cancel-build" {
+                    while !std.sys.Fs.exists("${args[0]}/bloodstone.pages.next")? {
+                        let p = bloodstone.progress(mut db)?
+                        if p.completed!=0 { fail Wrong {} }
+                        std.sys.Clock.sleep(.{ ns: 100000 })
+                    }
+                }
+                bloodstone.cancel_maintenance(mut db)?
+                bloodstone.start_maintenance(mut db)?
+                let _ = bloodstone.finish_maintenance(mut db)?
+                return
+            }
+            let failed = false
+            let _ = bloodstone.finish_maintenance(mut db) catch {
+                std.sys.IoError { kind, .. } => {
+                    failed = if mode=="fault" { kind is .NotEmpty || kind is .IsDir || kind is .NotPermitted }
+                        else { kind is .Denied || kind is .NotPermitted }
+                    bloodstone.Progress { durable: 0, saved: 0, submitted: 0, completed: 0, replaced: 0, max_lag: 0 }
+                }
+                _ => ?
+            }
+            if !failed { fail Wrong {} }
+            let usable: Option<u64> = try bloodstone.revision(mut db,"stream/0")
+            if mode=="fault" {
+                if usable is .Some(_) { fail Wrong {} }
+            } else {
+                if !(usable is .Some(1)) || bloodstone.checkpoint_deferred(db) is .None { fail Wrong {} }
+                std.sys.Stdio.write_out("deferred\n")?
+                while !std.sys.Fs.exists("${args[0]}/resume")? { std.sys.Clock.sleep(.{ ns: 1000000 }) }
+                bloodstone.start_maintenance(mut db)?
+                let p = bloodstone.finish_maintenance(mut db)?
+                if p.completed!=1 || bloodstone.checkpoint_deferred(db) is .Some(_) { fail Wrong {} }
+            }
+            return
+        }
+        if mode=="new-room" || mode=="new-room-verify" {
+            room(mut db,n+1,mode=="new-room-verify")?
+            return
+        }
+        if mode=="room" || mode=="room-verify" {
+            room(mut db,n,mode=="room-verify")?
+            return
+        }
+        if mode=="grow-verify" {
+            if bloodstone.restored_position(db)!=n || bloodstone.lookup_bytes(db)==0 { fail Wrong {} }
+            for i in 0..n {
+                let rows = bloodstone.load_all(mut db,"stream/$i",1)?
+                if rows.len()!=1 || rows[0].event!=seed(i).events[0] || rows[0].position!=i+1 ||
+                    bloodstone.commit(mut db,seed(i))?.last!=i+1 { fail Wrong {} }
+            }
+            return
+        }
+        if mode=="grow" {
+            if bloodstone.replay(mut db,bloodstone.start())? is .Some(_) { fail Wrong {} }
+            provide { std.sys.Threads.Denied } {
+                let launch: Option<()> = try bloodstone.start_maintenance(mut db)
+                if launch is .Some(_) { fail Wrong {} }
+            }
+            bloodstone.start_maintenance(mut db,256,0)?
+            build(mut db,256)?
+            wait_ready(mut db)?
+            build(mut db,n,256)?
+            let p = bloodstone.finish_maintenance(mut db)?
+            if p.saved!=n || bloodstone.lookup_bytes(db)==0 { fail Wrong {} }
+            std.sys.Stdio.write_out("verified $n ${p.completed} ${p.replaced}\n")?
+            return
+        }
+        let batches: u64 = if overflow { 3 } else if tuned { 2 } else { 1 }
+        if mode=="overflow" || mode=="maintenance" || mode=="tuned" {
+            if n<1000000 || bloodstone.restored_position(db)!=n+extra+(batches-1)*196608+(if overflow { 4098 } else { 0 }) { fail Wrong {} }
+            maintenance_cases(mut db,n-extra-768*batches,if tuned { 8192 } else { 2048 })?
+            return
+        }
+        if mode=="overflow-verify" || mode=="maint-verify" || mode=="tuned-verify" {
+            if n<1000000 { fail Wrong {} }
+            verify_maintenance(mut db,n,extra,batches)?
+            return
+        }
+        if mode=="catchup" {
+            bloodstone.start_maintenance(mut db)?
+            let p = bloodstone.finish_maintenance(mut db)?
+            if p.saved!=p.durable || p.completed!=1 || bloodstone.lookup_bytes(db)==0 { fail Wrong {} }
+            std.sys.Stdio.write_out("catchup ${std.sys.Clock.now()-t}\n")?
+            return
+        }
+        if mode=="checkpoint" {
+            bloodstone.checkpoint(mut db)?
+            std.sys.Stdio.write_out("checkpoint ${std.sys.Clock.now()-t}\n")?
+            return
+        }
+        if mode=="auto" || mode=="auto-verify" {
+            if n<1000 || bloodstone.lookup_bytes(db)==0 { fail Wrong {} }
+            let start = n-extra-256
+            let restored = bloodstone.restored_position(db)
+            std.sys.Stdio.write_out("restored $restored\n")?
+            if mode=="auto" {
+                if restored!=n+extra { fail Wrong {} }
+                let base = start
+                for slow in [false,true] {
+                    for interval in [0u64,2048u64] {
+                        for i in base..base+64 {
+                            if bloodstone.revision(mut db,"stream/$i")?!=1 { fail Wrong {} }
+                        }
+                        bloodstone.checkpoint(mut db)?
+                        bloodstone.automatic_checkpoints(mut db,interval,0)
+                        let prior = bloodstone.automatic_count(db)
+                        bench(mut db,base,64,64,slow,16384)?
+                        let publications = bloodstone.automatic_count(db)-prior
+                        std.sys.Stdio.write_out("publications $interval $publications\n")?
+                        if (interval==0 && publications!=0) || (interval!=0 && publications<7) { fail Wrong {} }
+                        base += 64
+                    }
+                }
+            } else {
+                let last = n+extra+65536
+                if restored>last || last-restored>=2048 { fail Wrong {} }
+                let times: Vec<u64> = []
+                for i in start..start+256 {
+                    let id = "stream/$i"
+                    let begin = std.sys.Clock.now()
+                    let rows = bloodstone.load_all(mut db,id,257)?
+                    times.push(std.sys.Clock.now()-begin)
+                    if rows.len()!=257 || rows[0].event!=seed(i,4000).events[0] || rows[0].position!=i+1 ||
+                        rows[0].revision!=1 || bloodstone.revision(mut db,id)?!=257 { fail Wrong {} }
+                    for j in 0..256 {
+                        let q = update(i,j)
+                        let r = rows[j+1]
+                        if r.revision!=j+2 || r.event!=q.events[0] || r.position<=rows[j].position ||
+                            r.position>last || bloodstone.commit(mut db,q)?.last!=r.position { fail Wrong {} }
+                    }
+                }
+                std.sys.Stdio.write_out("read suffix fast ${std.json.encode(times)}\n")?
+                std.sys.Stdio.write_out("verified $last\n")?
+            }
+            return
+        }
+        if fast {
+            if n<1000 || bloodstone.restored_position(db)!=n+extra { fail Wrong {} }
+            if mode=="fast" { return }
+            if mode=="index" {
+                bloodstone.build_lookup(mut db)?
+                std.sys.Stdio.write_out("index ${std.sys.Clock.now()-t}\n")?
+                return
+            }
+            if mode=="paired" || mode=="random" {
+                if bloodstone.lookup_bytes(db)==0 || n<1000000 { fail Wrong {} }
+                reads(mut db,n,extra,mode=="paired")?
+                return
+            }
+            if mode=="scale-write" {
+                let base = n-extra-256
+                for i in base..n-extra {
+                    if bloodstone.revision(mut db,"stream/$i")?!=1 { fail Wrong {} }
+                }
+                for slow in [false,true] {
+                    bench(mut db,base,64,1,slow)?
+                    bench(mut db,base+64,64,64,slow,8192)?
+                    base += 128
+                }
+                return
+            }
+        }
+        if args[1]=="build" {
+            if bloodstone.replay(mut db,bloodstone.start())? is .Some(_) { fail Wrong {} }
+            build(mut db,n)?
+            std.sys.Stdio.write_out("build ${std.sys.Clock.now()-t}\n")?
+            return
+        }
+        if args[1]=="sustain" {
+            for i in 768..960 {
+                if bloodstone.revision(mut db,"stream/$i")?!=1 { fail Wrong {} }
+            }
+            for trial in 0..3 {
+                bench(mut db,768+trial*64,64,64,true,8192)?
+            }
+            return
+        }
+        if args[1]=="bench" {
+            for i in 0..768 {
+                if bloodstone.revision(mut db,"stream/$i")?!=1 { fail Wrong {} }
+            }
+            let base: u64 = 0
+            for slow in [false,true] {
+                for writers in [1u64,8u64,64u64] {
+                    for limit in [1u64,64u64] {
+                        bench(mut db,base,writers,limit,slow)?
+                        base += 64
+                    }
+                }
+            }
+            return
+        }
+        if args[1]=="open" { return }
+        let cursor = bloodstone.start()
+        for i in 0..n {
+            let .Some(batch) = bloodstone.replay(mut db,cursor)? else { fail Wrong {} }
+            let q = seed(i,size)
+            if batch.key!=q.key || batch.records.len()!=1 || batch.records[0].position!=i+1 ||
+                batch.records[0].revision!=1 || batch.records[0].event!=q.events[0] { fail Wrong {} }
+            cursor = batch.next
+        }
+        std.sys.Stdio.write_out("replay ${std.sys.Clock.now()-t}\n")?
+        let load_start = std.sys.Clock.now()
+        let samples: Vec<u64> = []
+        let untouched = if fast { n-extra-256 } else { n }
+        for j in 0..256 {
+            let i = if fast { j*(untouched-1)/255 } else { n-1-j*(n-minimum)/255 }
+            let id = "stream/$i"
+            let begin = std.sys.Clock.now()
+            let rows = bloodstone.load_all(mut db,id,1)?
+            samples.push(std.sys.Clock.now()-begin)
+            let q = seed(i,size)
+            if rows.len()!=1 || rows[0].position!=i+1 || rows[0].event!=q.events[0] ||
+                rows[0].revision!=1 || bloodstone.revision(mut db,id)?!=1 ||
+                bloodstone.commit(mut db,q)?.last!=i+1 { fail Wrong {} }
+        }
+        std.sys.Stdio.write_out("sample ${std.sys.Clock.now()-load_start} ${std.json.encode(samples)}\n")?
+        if fast {
+            let pos = n
+            for j in 0..extra {
+                let .Some(batch) = bloodstone.replay(mut db,cursor)? else { fail Wrong {} }
+                let i = n-1-j
+                let id = "stream/$i"
+                pos += 1
+                let event = bloodstone.Event { id: id.clone(), kind: "Created", payload: Vec.filled(1000000,0) }
+                if batch.key!="zero/$i" || batch.records.len()!=1 || batch.records[0].event!=event ||
+                    batch.records[0].position!=pos || batch.records[0].revision!=2 { fail Wrong {} }
+                if j%1000==0 {
+                    let q = bloodstone.Request { key: batch.key.clone(), expected: [bloodstone.Expect { id: id.clone(), revision: 1 }], events: [event] }
+                    if bloodstone.revision(mut db,id)?!=2 || bloodstone.commit(mut db,q)?.last!=pos { fail Wrong {} }
+                }
+                cursor = batch.next
+            }
+            let base = untouched
+            for trial in 0..2 {
+                for count in [1024u64,8192u64] {
+                    cursor = verify_case(mut db,cursor,pos,base,64,count,4000)?
+                    pos += count
+                    base += 64
+                }
+            }
+            std.sys.Stdio.write_out("verified $pos\n")?
+        }
+        if args[1]=="verify" || extended {
+            let base: u64 = 0
+            let pos = n
+            for round in 0..2 {
+                for width in [1u64,8u64,64u64] {
+                    for mode in 0..2 {
+                        cursor = verify_case(mut db,cursor,pos,base,width,1024)?
+                        pos += 1024
+                        base += 64
+                    }
+                }
+            }
+            if extended {
+                for trial in 0..3 {
+                    cursor = verify_case(mut db,cursor,pos,base,64,8192)?
+                    pos += 8192
+                    base += 64
+                }
+            }
+            std.sys.Stdio.write_out("verified $pos\n")?
+        }
+        if bloodstone.replay(mut db,cursor)? is .Some(_) { fail Wrong {} }
+    }
+}
+
+priv fn verify_case(mut db: bloodstone.Store, start: bloodstone.Cursor, offset: u64, base: u64, width: u64, total: u64, size: u64 = 10000)
+    -> bloodstone.Cursor needs { std.sys.Fs }
+    fails { std.sys.IoError, bloodstone.Error, bloodstone.Conflict, Wrong } {
+    let cursor = start
+    let pos = offset
+    let counts: Vec<u64> = Vec.filled(width,0)
+    for j in 0..total {
+        let .Some(batch) = bloodstone.replay(mut db,cursor)? else { fail Wrong {} }
+        if batch.records.len()!=1 { fail Wrong {} }
+        let r = batch.records[0]
+        let found = for k in 0..width {
+            if r.event.id!="stream/${base+k}" { continue }
+            let q = update(base+k,counts[k])
+            pos += 1
+            if r.event!=q.events[0] || batch.key!=q.key || r.position!=pos ||
+                r.revision!=counts[k]+2 || bloodstone.commit(mut db,q)?.last!=pos { fail Wrong {} }
+            counts[k] += 1
+            break true
+        } else { false }
+        if !found { fail Wrong {} }
+        cursor = batch.next
+    }
+    for k in 0..width {
+        let id = "stream/${base+k}"
+        if counts[k]!=total/width || bloodstone.revision(mut db,id)?!=counts[k]+1 ||
+            bloodstone.commit(mut db,seed(base+k,size))?.first!=base+k+1 { fail Wrong {} }
+    }
+    cursor
+}
+
+priv linear struct Job {
+    client: bloodstone.Client,
+    gate: std.sync.Shared<std.sync.Latch>,
+    stream: u64,
+    count: u64,
+}
+
+priv fn update(stream: u64, i: u64) -> bloodstone.Request {
+    let id = "stream/$stream"
+    bloodstone.Request { key: "update/$stream/$i", expected: [bloodstone.Expect { id: id.clone(), revision: i+1 }],
+        events: [bloodstone.Event { id, kind: "Posted", payload: Vec.filled(64,42) }] }
+}
+
+priv fn run(move job: Job) -> Vec<u64> needs { std.sys.Clock } {
+    let Job { client, gate, stream, count } = move job
+    defer bloodstone.release(move client)
+    defer std.sync.Shared.release(move gate)
+    let times: Vec<u64> = []
+    gate.with { latch => latch.wait() }
+    for i in 0..count {
+        let q = update(stream,i)
+        let t = std.sys.Clock.now()
+        let .Ok(result) = try bloodstone.submit(client,move q) else { break }
+        times.push(std.sys.Clock.now()-t)
+        if !(result is .Accepted(_)) { return [] }
+    }
+    times
+}
+
+priv fn bench(mut db: bloodstone.Store, base: u64, writers: u64, limit: u64, slow: bool, total: u64 = 1024, active: bool = false)
+    needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, bloodstone.Error, Wrong } {
+    let queue = bloodstone.queue(64)
+    let gate = std.sync.Shared.new(std.sync.Latch.new(1))
+    defer std.sync.Shared.release(move gate)
+    let threads = Vec.new_linear<std.sys.Thread<Vec<u64>>>()
+    for i in 0..writers {
+        let job = Job { client: bloodstone.client(queue), gate: gate.share(), stream: base+i, count: total/writers }
+        match move std.sys.Thread.spawn(move job, { move j => run(move j) }) {
+            .Ok(thread) => threads.push_linear(move thread)
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error } = move e
+                let Job { client, gate: g, .. } = move arg
+                bloodstone.release(move client)
+                std.sync.Shared.release(move g)
+                bloodstone.shutdown(move queue)
+                gate.with { latch => latch.count_down() }
+                threads.drain_with { move thread => let _ = std.sys.Thread.join(move thread) }
+                fail error
+            }
+        }
+    }
+    let start = std.sys.Clock.now()
+    gate.with { latch => latch.count_down() }
+    let published = bloodstone.automatic_count(db)
+    let pauses: Vec<u64> = []
+    let began: u64 = 0
+    let stats = {
+        errdefer threads.drain_with { move thread => let _ = std.sys.Thread.join(move thread) }
+        bloodstone.serve_observed(mut db,move queue,limit,{ =>
+            if slow { std.sys.Clock.sleep(.{ ns: 20000000 }) }
+        }) { active =>
+            if active { began = std.sys.Clock.now() } else { pauses.push(std.sys.Clock.now()-began) }
+        }?
+    }
+    let elapsed = std.sys.Clock.now()-start
+    let drain = std.sys.Clock.now()
+    let times: Vec<u64> = []
+    threads.drain_with { move thread =>
+        for t in std.sys.Thread.join(move thread) { times.push(t) }
+    }
+    let progress = if active { bloodstone.progress(mut db)? } else { bloodstone.Progress {
+        durable: 0, saved: 0, submitted: 0, completed: 0, replaced: 0, max_lag: 0 } }
+    let final = if active { bloodstone.finish_maintenance(mut db)? } else { progress }
+    let extra = std.sys.Clock.now()-drain
+    if times.len()!=total || stats.requests!=total || stats.groups!=stats.syncs { fail Wrong {} }
+    if bloodstone.checkpoint_deferred(db) is .Some(_) || pauses.len()!=bloodstone.automatic_count(db)-published { fail Wrong {} }
+    if active {
+        if final.durable!=final.saved || final.completed+final.replaced!=final.submitted { fail Wrong {} }
+        std.sys.Stdio.write_out("drain $extra ${progress.durable-progress.saved} ${progress.max_lag} ${progress.completed-1} ${final.completed-1} ${final.replaced} ${elapsed+extra}\n")?
+    }
+    if !pauses.is_empty() { std.sys.Stdio.write_out("pauses ${std.json.encode(pauses)}\n")? }
+    std.sys.Stdio.write_out("case $slow $writers $limit $elapsed ${stats.groups} ${stats.syncs} ${std.json.encode(times)}\n")?
+}
+
+// Alternating order splits the benefit of a just-read frame across paths.
+priv fn reads(mut db: bloodstone.Store, n: u64, extra: u64, paired: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, bloodstone.Error, Wrong } {
+    for kind in ["hit","missing","updated"] {
+        let baseline: Vec<u64> = []
+        let fast: Vec<u64> = []
+        let seen: Map<u64,bool> = Map.new()
+        let x: u64 = if paired { 17 } else { 54321 }
+        let count: u64 = if paired { 1024 } else { 4096 }
+        while fast.len()<count {
+            x = (x*48271)%2147483647
+            let i = if kind=="updated" { n-1-x%extra } else { x%(n-extra-3072) }
+            if seen.contains(i) { continue }
+            seen.insert(i,true)
+            let id = if kind=="missing" { "absent/$i" } else { "stream/$i" }
+            for pass in 0..2 {
+                let full = (seen.len()+pass)%2==0
+                if full && !paired { continue }
+                let t = std.sys.Clock.now()
+                let rows = bloodstone.load_all(mut db,id,2,full)?
+                let elapsed = std.sys.Clock.now()-t
+                if full { baseline.push(elapsed) } else { fast.push(elapsed) }
+                if kind=="missing" {
+                    if !rows.is_empty() { fail Wrong {} }
+                    continue
+                }
+                if rows.len()!=if kind=="updated" { 2 } else { 1 } { fail Wrong {} }
+                if rows[0].position!=i+1 || rows[0].revision!=1 || rows[0].event!=seed(i,4000).events[0] { fail Wrong {} }
+                if kind=="updated" {
+                    let event = bloodstone.Event { id: id.clone(), kind: "Created", payload: Vec.filled(1000000,0) }
+                    if rows[1].position!=n+n-i || rows[1].revision!=2 || rows[1].event!=event { fail Wrong {} }
+                }
+            }
+        }
+        if paired { std.sys.Stdio.write_out("read $kind baseline ${std.json.encode(baseline)}\n")? }
+        std.sys.Stdio.write_out("read $kind fast ${std.json.encode(fast)}\n")?
+    }
+}
+
+priv fn wait_ready(mut db: bloodstone.Store)
+    needs { std.sys.Clock } fails { std.sys.IoError, bloodstone.Error, Wrong } {
+    loop {
+        let p = bloodstone.progress(mut db)?
+        if p.completed!=0 { return }
+        if bloodstone.checkpoint_deferred(db) is .Some(_) { fail Wrong {} }
+        std.sys.Clock.sleep(.{ ns: 1000000 })
+    }
+}
+
+priv fn maintenance_cases(mut db: bloodstone.Store, start: u64, interval: u64)
+    needs { std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, bloodstone.Error, Wrong } {
+    let base = start
+    for round in 0..3 {
+        for slow in [false,true] {
+            for turn in 0..2 {
+                let active = (turn+round)%2==1
+                let t = std.sys.Clock.now()
+                bloodstone.start_maintenance(mut db,interval,0)?
+                wait_ready(mut db)?
+                if !active { let _ = bloodstone.finish_maintenance(mut db)? }
+                std.sys.Stdio.write_out("warm ${std.sys.Clock.now()-t}\n")?
+                for i in base..base+64 {
+                    if bloodstone.revision(mut db,"stream/$i")?!=1 { fail Wrong {} }
+                }
+                std.sys.Stdio.write_out("trial $round $active $base\n")?
+                bench(mut db,base,64,64,slow,16384,active)?
+                base += 64
+            }
+        }
+    }
+}
+
+priv fn verify_maintenance(mut db: bloodstone.Store, n: u64, extra: u64, batches: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, bloodstone.Error, bloodstone.Conflict, Wrong } {
+    let last = n+extra+12*16384*batches+(if batches==3 { 4098 } else { 0 })
+    let restored = bloodstone.restored_position(db)
+    if restored!=last || bloodstone.lookup_bytes(db)==0 { fail Wrong {} }
+    let times: Vec<u64> = []
+    for i in n-extra-768*batches..n-extra {
+        let id = "stream/$i"
+        if !bloodstone.lookup_indexed(db,id) { fail Wrong {} }
+        let begin = std.sys.Clock.now()
+        let rows = bloodstone.load_all(mut db,id,257)?
+        times.push(std.sys.Clock.now()-begin)
+        if rows.len()!=257 || rows[0].event!=seed(i,4000).events[0] || rows[0].position!=i+1 ||
+            rows[0].revision!=1 || bloodstone.revision(mut db,id)?!=257 { fail Wrong {} }
+        for j in 0..256 {
+            let q = update(i,j)
+            let r = rows[j+1]
+            if r.revision!=j+2 || r.event!=q.events[0] || r.position<=rows[j].position ||
+                r.position>last || bloodstone.commit(mut db,q)?.last!=r.position { fail Wrong {} }
+        }
+    }
+    std.sys.Stdio.write_out("read hot fast ${std.json.encode(times)}\n")?
+    std.sys.Stdio.write_out("verified $last\n")?
+    reads(mut db,n,extra,false)?
+}
+
+priv fn room(mut db: bloodstone.Store, n: u64, verify: bool)
+    needs { std.sys.Fs, std.sys.Threads, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, bloodstone.Error, bloodstone.Conflict, Wrong } {
+    let stream = n
+    let id = "stream/$stream"
+    let hash = std.hash.crc32c(std.bytes.of_str(id))%65536
+    let other = n+10000
+    while std.hash.crc32c(std.bytes.of_str("stream/$other"))%65536!=hash { other += 1 }
+    let neighbor = "stream/$other"
+    if !verify {
+        bloodstone.start_maintenance(mut db,512,0)?
+        let _ = bloodstone.commit(mut db,seed(other,4000))?
+        let _ = bloodstone.commit(mut db,seed(stream,4000))?
+    }
+    let written: u64 = 0
+    for target in [16u64,512u64,4096u64] {
+        if verify && target!=4096 { continue }
+        if !verify {
+            while written<target {
+                let qs: Vec<bloodstone.Request> = []
+                while written<target && qs.len()<64 {
+                    qs.push(update(stream,written))
+                    written += 1
+                }
+                for answer in bloodstone.commit_group(mut db,qs)? {
+                    if !(answer is .Accepted(_)) { fail Wrong {} }
+                }
+            }
+            let p = bloodstone.finish_maintenance(mut db)?
+            if p.saved!=p.durable { fail Wrong {} }
+        }
+        if !bloodstone.lookup_indexed(db,id) { fail Wrong {} }
+        let hot: Vec<u64> = []
+        let cold: Vec<u64> = []
+        for pass in 0..32 {
+            let begin = std.sys.Clock.now()
+            let rows = bloodstone.load_all(mut db,id,target+1)?
+            hot.push(std.sys.Clock.now()-begin)
+            if rows.len()!=target+1 || rows[0].event!=seed(stream,4000).events[0] { fail Wrong {} }
+            for j in 0..target {
+                if rows[j+1].revision!=j+2 || rows[j+1].event!=update(stream,j).events[0] ||
+                    rows[j+1].position!=rows[j].position+1 { fail Wrong {} }
+            }
+            let t = std.sys.Clock.now()
+            let single = bloodstone.load_all(mut db,neighbor,1)?
+            cold.push(std.sys.Clock.now()-t)
+            if single.len()!=1 || single[0].event!=seed(other,4000).events[0] { fail Wrong {} }
+        }
+        std.sys.Stdio.write_out("read room $target ${std.json.encode(hot)}\n")?
+        std.sys.Stdio.write_out("read neighbor $target ${std.json.encode(cold)}\n")?
+        if !verify && target!=4096 { bloodstone.start_maintenance(mut db,512,0)? }
+    }
+}

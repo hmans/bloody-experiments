@@ -177,7 +177,7 @@ priv fn connect_core(mut bus: Bus, now: u64) needs { std.sys.Net } {
 }
 
 // Bloodflow loss never stops the Bloodstream session. Local state remains useful.
-priv fn presence(mut hub: Hub, now: u64) needs { std.sys.Net } {
+priv fn presence(mut hub: Hub, now: u64) needs { Journal, std.sys.Net } {
     let rooms = local_state(hub,now)
     let i: u64 = 0
     while i < hub.bus.link.leases.len() {
@@ -185,7 +185,20 @@ priv fn presence(mut hub: Hub, now: u64) needs { std.sys.Net } {
             if (try hub.bus.link.leases.swap_remove(i)) is .Err { break }
         } else { i += 1 }
     }
-    if hub.bus.fd.is_none() && !hub.bus.link.seeds.is_empty() && now >= hub.bus.link.retry {
+    if Journal.signals(std.json.encode(rooms)) is .Some(peers) {
+        hub.bus.link.leases.clear()
+        hub.bus.link.port = hub.bus.link.source
+        for data in peers {
+            if data.is_empty() { continue }
+            let .Ok(remote) = try std.json.decode<Vec<Pulse>>(data) else { continue }
+            if remote.len()>128 { continue }
+            for pulse in remote {
+                if pulse.source!=hub.bus.link.source && token(pulse.room) && pulse.online.len()<=128 {
+                    hub.bus.link.leases.push(Lease { update: Update { seq: now, pulse: pulse.clone() }, expires: now+2000000000 })
+                }
+            }
+        }
+    } else if hub.bus.fd.is_none() && !hub.bus.link.seeds.is_empty() && now >= hub.bus.link.retry {
         connect_core(mut hub.bus,now)
     }
     if hub.bus.fd is .Some(fd) {

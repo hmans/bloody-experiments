@@ -1,0 +1,56 @@
+namespace bloodstone
+
+// Bucket heads are exact snapshots. Shared Bloom words only gain bits
+// during maintenance. Seeing a later insertion can only cost a disk probe.
+priv linear struct Index {
+    buckets: Vec<u64>,
+    bits: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
+    words: u64,
+}
+
+priv fn empty_index() -> Index {
+    Index { buckets: [], bits: std.sync.Shared.new_mutex<Vec<u64>>([]), words: 0 }
+}
+
+priv fn drop_index(move idx: Index) {
+    let Index { bits, .. } = move idx
+    std.sync.Shared.release_mutex(move bits)
+}
+
+priv fn share_filter(idx: Index) -> Index {
+    Index { buckets: [], bits: idx.bits.share(), words: idx.words }
+}
+
+priv fn fingerprint(id: str) -> u64 { std.hash.xxh64(std.bytes.of_str(id),0) }
+
+priv fn remember(mut idx: Index, id: str, link: u64) {
+    idx.buckets[bucket(id).to_u64()] = link
+    let h = fingerprint(id)
+    std.sync.Shared.with_mutex(idx.bits) { mut bits =>
+        for i in 0..(if bits.len()==262144 { 3u64 } else { 8u64 }) {
+            bits[(h>>6)%bits.len()] |= 1u64<<(h%64)
+            h = std.hash.mix64(h)
+        }
+    }
+}
+
+priv fn possible(idx: Index, id: str) -> bool {
+    let h = fingerprint(id)
+    std.sync.Shared.with_mutex(idx.bits) { mut bits =>
+        for i in 0..(if bits.len()==262144 { 3u64 } else { 8u64 }) {
+            if (bits[(h>>6)%bits.len()] & (1u64<<(h%64)))==0 { return false }
+            h = std.hash.mix64(h)
+        }
+        true
+    }
+}
+
+priv fn reset_index(mut idx: Index, large: bool) {
+    idx.buckets = Vec.filled(65536,0)
+    let n: u64 = if large { 2097152 } else { 262144 }
+    idx.words = n
+    std.sync.Shared.with_mutex(idx.bits) { mut bits =>
+        if bits.len()!=n { bits = Vec.filled(n,0) }
+        else { for i in 0..n { bits[i] = 0 } }
+    }
+}

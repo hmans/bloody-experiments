@@ -1,0 +1,247 @@
+namespace bloodstone
+
+priv struct Snapshot { end: Cursor, tail: u64, heads: Vec<u64>, keys: Vec<u64> }
+
+@derive(Copy)
+pub struct Progress {
+    pub durable: u64, pub saved: u64, pub submitted: u64, pub completed: u64,
+    pub replaced: u64, pub max_lag: u64,
+}
+
+priv struct Mailbox {
+    pending: Option<Snapshot>, ready: Option<Directory>, saved: Cursor,
+    completed: u64, stopped: bool, fault: Option<std.sys.IoError>, failed: bool, deferred: Option<std.sys.IoKind>,
+}
+
+priv linear struct Worker {
+    state: std.sync.Shared<std.sync.Mutex<Mailbox>>,
+    wake: std.sync.Sink<bool>, thread: std.sys.Thread<()>,
+    sent: Cursor, submitted: u64, replaced: u64, max_lag: u64,
+}
+
+priv linear struct Maintenance {
+    db: Store, state: std.sync.Shared<std.sync.Mutex<Mailbox>>, inbox: std.sync.Channel<bool>,
+}
+
+priv fn dispose(move job: Maintenance) needs { std.sys.Fs } {
+    let Maintenance { db, state, inbox } = move job
+    close(move db)
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Channel.release(move inbox)
+}
+
+priv fn maintain(mut db: Store, move target: Snapshot, audit: bool)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let Snapshot { end, tail, heads, keys } = move target
+    db.end = end
+    db.last_frame = tail
+    db.heads.buckets = move heads
+    db.keys.buckets = move keys
+    maintain_pages(mut db,audit)?
+    persist(mut db,false)?
+}
+
+priv fn run_worker(move job: Maintenance) needs { std.sys.Fs } {
+    defer dispose(move job)
+    let audit = true
+    loop {
+        let .Ok(_) = try job.inbox.recv() else { break }
+        let work = std.sync.Shared.with_mutex(job.state) { mut box => std.Option.take(mut box.pending) }
+        let .Some(target) = move work else { continue }
+        if stopping(job.db) { break }
+        let failed = false
+        let fault: Option<std.sys.IoError> = .None
+        maintain(mut job.db,move target,audit) catch {
+            std.sys.IoError { kind, path } => { failed = true; fault = .Some(std.sys.IoError { kind, path }) }
+            Error.Closed => { if stopping(job.db) { break }; failed = true }
+            Error.Corrupt | Error.Invalid | Error.Limit | Error.ReusedKey => { failed = true }
+        }
+        let deferred = job.db.policy.deferred
+        let saved = job.db.policy.saved
+        let ready: Option<Directory> = if failed || deferred is .Some(_) { .None } else { .Some(job.db.directory.clone()) }
+        std.sync.Shared.with_mutex(job.state) { mut box =>
+            box.fault = std.Option.take(mut fault)
+            box.failed = failed
+            box.deferred = deferred
+            if !failed && deferred is .None {
+                box.ready = std.Option.take(mut ready)
+                box.saved = saved
+                box.completed += 1
+            }
+        }
+        if failed || deferred is .Some(_) { break }
+        audit = false
+    }
+}
+
+// Install the worker only after recovery, promotion and successful spawn.
+// Its descriptor never owns or unlocks the exclusive journal lock.
+pub fn start_maintenance(mut db: Store, events: u64 = 65536, bytes: u64 = 268435456)
+    needs { std.sys.Threads, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if db.worker is .Some(_) { fail Error.Invalid }
+    guard(mut db)?
+    promote(mut db)?
+    let fd = std.sys.Fs.open("${db.root}/bloodstone.log",.ReadNonBlockNoFollow)?
+    let shadow = Store { control: .None, fd, root: db.root.clone(), heads: share_filter(db.heads), keys: share_filter(db.keys),
+        end: db.end, last_frame: db.last_frame, directory: db.directory.clone(), worker: .None,
+        restored: db.restored, policy: db.policy, poisoned: false }
+    let inbox = std.sync.Channel.new<bool>(1)
+    let state = std.sync.Shared.new_mutex(Mailbox { pending: .None, ready: .None, saved: db.policy.saved,
+        completed: 0, stopped: false, fault: .None, failed: false, deferred: .None })
+    let unused = std.mem.replace(mut shadow.control,.Some(state.share()))
+    release_control(move unused)
+    let job = Maintenance { db: move shadow, state: state.share(), inbox: move inbox }
+    {
+        errdefer {
+            dispose(move job)
+            std.sync.Shared.release_mutex(move state)
+        }
+        let a = std.sys.Fs.stat_fd(db.fd)?
+        let b = std.sys.Fs.stat_fd(job.db.fd)?
+        if a.dev!=b.dev || a.inode!=b.inode || a.inode_hi!=b.inode_hi { fail Error.Corrupt }
+    }
+    let wake = job.inbox.sink()
+    match move std.sys.Thread.spawn(move job,{ move j => run_worker(move j) }) {
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            std.sync.Sink.release(move wake)
+            dispose(move arg)
+            std.sync.Shared.release_mutex(move state)
+            fail error
+        }
+        .Ok(thread) => {
+            install(mut db,Worker { state, wake, thread, sent: start(), submitted: 0, replaced: 0, max_lag: 0 })
+        }
+    }
+    automatic_checkpoints(mut db,events,bytes)
+    schedule(mut db,true)
+}
+
+priv fn schedule(mut db: Store, force: bool) {
+    let .Some(w) = db.worker else { return }
+    let end = db.end
+    if end.offset==w.sent.offset || db.policy.deferred is .Some(_) { return }
+    let lag = std.sync.Shared.with_mutex(w.state) { mut box => end.last-box.saved.last }
+    let p = db.policy
+    let send = force || (p.events!=0 && end.last-w.sent.last>=p.events) ||
+        (p.bytes!=0 && end.offset-w.sent.offset>=p.bytes)
+    let pending: Option<Snapshot> = if send { .Some(Snapshot { end, tail: db.last_frame,
+        heads: db.heads.buckets.clone(), keys: db.keys.buckets.clone() }) } else { .None }
+    let .Some(worker) = move std.Option.take(mut db.worker) else { return }
+    if !force && lag>worker.max_lag { worker.max_lag = lag }
+    if send {
+        let replaced = std.sync.Shared.with_mutex(worker.state) { mut box =>
+            let full = box.pending is .Some(_)
+            box.pending = std.Option.take(mut pending)
+            full
+        }
+        if replaced { worker.replaced += 1 }
+        worker.sent = end
+        worker.submitted += 1
+        match worker.wake.try_send(true) {
+            .Err(.Closed { .. }) => {
+                std.sync.Shared.with_mutex(worker.state) { mut box =>
+                    if box.deferred is .None { box.failed = true }
+                }
+            }
+            _ => {}
+        }
+    }
+    install(mut db,move worker)
+}
+
+priv fn promote(mut db: Store) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    errdefer { db.poisoned = true }
+    prepare_indexes(mut db,true)?
+}
+
+priv fn release_control(move control: Option<std.sync.Shared<std.sync.Mutex<Mailbox>>>) {
+    if move control is .Some(c) { std.sync.Shared.release_mutex(move c) }
+}
+
+priv fn stopping(db: Store) -> bool {
+    let .Some(c) = db.control else { return false }
+    std.sync.Shared.with_mutex(c) { mut box => box.stopped }
+}
+
+priv fn harvest(mut db: Store) -> u64 fails { Error, std.sys.IoError } {
+    let .Some(w) = db.worker else { return 0 }
+    let (ready,saved,deferred,completed,fault,failed) = std.sync.Shared.with_mutex(w.state) { mut box =>
+        (std.Option.take(mut box.ready),box.saved,box.deferred,box.completed,box.fault.clone(),box.failed)
+    }
+    if ready is .Some(dir) { db.directory = move dir }
+    db.policy.saved = saved
+    db.policy.deferred = deferred
+    if failed {
+        db.poisoned = true
+        if fault is .Some(e) { fail e.clone() }
+        fail Error.Corrupt
+    }
+    completed
+}
+
+pub fn progress(mut db: Store) -> Progress fails { Error, std.sys.IoError } {
+    let completed = harvest(mut db)?
+    if db.poisoned { fail Error.Closed }
+    let .Some(w) = db.worker else { fail Error.Invalid }
+    Progress { durable: db.end.last, saved: db.policy.saved.last, submitted: w.submitted,
+        completed, replaced: w.replaced, max_lag: w.max_lag }
+}
+
+priv fn join_worker(move w: Worker, stop: bool = true) -> Mailbox {
+    let Worker { state, wake, thread, .. } = move w
+    if stop {
+        std.sync.Shared.with_mutex(state) { mut box => box.stopped = true; box.pending = .None }
+    }
+    std.sync.Sink.release(move wake)
+    std.sys.Thread.join(move thread)
+    defer std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.with_mutex(state) { mut box =>
+        box.pending = .None
+        box.clone()
+    }
+}
+
+priv fn detach(mut db: Store, stop: bool) -> u64 fails { Error, std.sys.IoError } {
+    let .Some(w) = move std.Option.take(mut db.worker) else { fail Error.Invalid }
+    let box = join_worker(move w,stop)
+    automatic_checkpoints(mut db,0,0)
+    if box.ready is .Some(dir) { db.directory = move dir }
+    db.policy.saved = box.saved
+    db.policy.deferred = box.deferred
+    if box.failed {
+        db.poisoned = true
+        if box.fault is .Some(e) { fail e.clone() }
+        fail Error.Corrupt
+    }
+    box.completed
+}
+
+/// Stop optional work, wait for the worker and keep the journal lock.
+pub fn cancel_maintenance(mut db: Store) fails { Error, std.sys.IoError } {
+    let _ = detach(mut db,true)?
+}
+
+/// Submit the last stable prefix and join, including on owner failure.
+pub fn finish_maintenance(mut db: Store) -> Progress needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let p = {
+        errdefer {
+            if db.worker is .Some(_) { let _: Option<()> = try cancel_maintenance(mut db) }
+        }
+        guard(mut db)?
+        schedule(mut db,true)
+        progress(mut db)?
+    }
+    p.completed = detach(mut db,false)?
+    p.saved = db.policy.saved.last
+    if db.policy.deferred is .Some(kind) {
+        fail std.sys.IoError { kind, path: "${db.root}/bloodstone.idx.next" }
+    }
+    if p.saved!=p.durable { db.poisoned = true; fail Error.Closed }
+    p
+}
+
+priv fn install(mut db: Store, move w: Worker) {
+    let old = std.mem.replace(mut db.worker,.Some(move w))
+    if move old is .Some(prior) { let _ = join_worker(move prior) }
+}
