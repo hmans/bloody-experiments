@@ -21,7 +21,6 @@ priv service Lab {
 
 priv fn arrive(mut b: Broker, req: Request) -> Response
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    if req.op == "status" { return peer_reply(b, if b.r.leader { "leader" } else { "follower" }) }
     let reply = peer_request(mut b, req)?
     checkpoint(mut b)?
     reply

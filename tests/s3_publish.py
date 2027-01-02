@@ -28,7 +28,7 @@ class Storage(online.Storage):
         super().send_response(code, message)
 
 
-def publish_batches(leader, batches, snapshot):
+def publish_batches(leader, batches, snapshot, acknowledged=None):
     gate = threading.Barrier(len(batches)+1)
 
     width = len(batches[0][0])
@@ -46,7 +46,8 @@ def publish_batches(leader, batches, snapshot):
             start = time.monotonic()
             # No other writer uses this subject. A higher revision
             # on retry resolves an uncertain commit without duplication.
-            for attempt in range(10):
+            retries = 0
+            for attempt in range(1000 if acknowledged else 10):
                 try:
                     with socket.create_connection(('127.0.0.1', port), timeout=3) as sock:
                         sock.sendall(frame)
@@ -62,12 +63,19 @@ def publish_batches(leader, batches, snapshot):
                     failures['resolved'] += 1
                     break
                 failures[status] += 1
-                if status not in ('unknown', 'unavailable'):
-                    raise RuntimeError(reply)
+                if acknowledged and status == 'backpressure':
+                    time.sleep(.005)
+                    continue
+                retries += 1
+                if retries >= 10 or status not in ('unknown', 'unavailable'):
+                    raise RuntimeError((status, failures))
                 port = online.leader()
             else:
                 raise RuntimeError(failures)
-            times.append((expected//width, (time.monotonic()-start)*1000))
+            now = time.monotonic()
+            if acknowledged:
+                acknowledged(expected//width, now)
+            times.append((expected//width, (now-start)*1000))
         return times, failures
 
     with ThreadPoolExecutor(len(batches)) as pool:

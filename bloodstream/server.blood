@@ -34,6 +34,12 @@ priv fn dispatch(mut b: Broker, req: Request) -> Response
         if req.op == "status" {
             let status = peer_reply(b, if b.r.leader { "leader" } else { "follower" })
             status.members = b.r.vote.group.clone()
+            if !b.r.vote.epoch.is_empty() {
+                status.epoch = b.r.vote.epoch.clone()
+                status.durability = if b.r.vote.quorum { "quorum" } else { "object" }
+                status.archived_slot = if b.r.vote.quorum { b.r.dir.archived } else { slots(b.r) }
+                status.archived = entry(b.r.dir,status.archived_slot)?.end
+            }
             return status
         }
         if !b.r.leader { return peer_reply(b, "unavailable") }
@@ -83,7 +89,7 @@ priv fn dispatch(mut b: Broker, req: Request) -> Response
 
 /// One directory and one stream per process. Serialize compare-and-append and
 /// replay so that a new connection can resolve an interrupted acknowledgement.
-pub fn serve(root: str, addr: std.sys.SocketAddr, bucket: str, group: str = "", compacting: bool = false)
+pub fn serve(root: str, addr: std.sys.SocketAddr, bucket: str, group: str = "", compacting: bool = false, durability: Durability = .Object)
     needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads, std.sys.Poll, std.sys.Process, http.Client, std.tasks.Tasks }
     fails { std.sys.IoError, http.ClientError, InvalidSubject, Corrupt, std.json.Bad } {
     let ready = std.sync.Channel.new<Packing>(1)
@@ -92,18 +98,29 @@ pub fn serve(root: str, addr: std.sys.SocketAddr, bucket: str, group: str = "", 
     defer std.sync.Channel.release(move wake)
     let jobs = std.sync.Channel.new<Source>(1)
     defer std.sync.Channel.release(move jobs)
+    let uploads = std.sync.Channel.new<Upload>(1)
+    defer std.sync.Channel.release(move uploads)
+    let done = std.sync.Channel.new<Progress>(1)
+    defer std.sync.Channel.release(move done)
     provide { SocketPeers } {
-        if compacting {
+        if durability is .Quorum {
+            if compacting || group.is_empty() || bucket.is_empty() { fail Corrupt {} }
+            scope {
+                let worker = fork { archive_loop(uploads,done) }
+                defer { uploads.close(); std.tasks.Task.join_ok(move worker) }
+                run_server(root,addr,bucket,group,false,jobs,ready,wake,true,uploads,done)?
+            }
+        } else if compacting {
             scope {
                 let worker = fork { work(jobs,ready,wake) }
                 defer { jobs.close(); std.tasks.Task.join_ok(move worker) }
-                run_server(root,addr,bucket,group,true,jobs,ready,wake)?
+                run_server(root,addr,bucket,group,true,jobs,ready,wake,false,uploads,done)?
             }
-        } else { run_server(root,addr,bucket,group,false,jobs,ready,wake)? }
+        } else { run_server(root,addr,bucket,group,false,jobs,ready,wake,false,uploads,done)? }
     }
 }
 
-priv fn run_server(root: str, addr: std.sys.SocketAddr, bucket: str, group: str, compacting: bool, queue: std.sync.Channel<Source>, ready: std.sync.Channel<Packing>, wake: std.sync.Channel<bool>)
+priv fn run_server(root: str, addr: std.sys.SocketAddr, bucket: str, group: str, compacting: bool, queue: std.sync.Channel<Source>, ready: std.sync.Channel<Packing>, wake: std.sync.Channel<bool>, quorum: bool, uploads: std.sync.Channel<Upload>, done: std.sync.Channel<Progress>)
     needs { Peers, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads, std.sys.Poll, std.sys.Process, http.Client }
     fails { std.sys.IoError, http.ClientError, InvalidSubject, Corrupt, std.json.Bad } {
     let .Some(lock) = std.sys.Fs.try_lock_path("$root/writer.lock")? else { fail wire_error() }
@@ -116,10 +133,12 @@ priv fn run_server(root: str, addr: std.sys.SocketAddr, bucket: str, group: str,
     } else if std.sys.Fs.exists("$root/manifest.json")? {
         recover_files(root, bucket)?
     } else if clustered { fail Corrupt {} } else { create(root, bucket, 64)? }
-    let broker = if clustered { restore_r3(move stream, addr, group)? } else { open_broker(move stream)? }
-    let next_job: u64 = 0
+    // Reserve membership before checking the catalog generation. This
+    // also excludes a concurrent offline quorum restore.
     let listener = std.sys.Net.listen(addr, .{})?
     defer std.sys.Net.close_quiet(move listener)
+    let broker = if clustered { restore_r3(move stream, addr, group, quorum)? } else { open_broker(move stream)? }
+    let next_job: u64 = 0
     let inbox = std.sync.Channel.new<bloodflow.Incoming>(128)
     let sink = inbox.sink()
     defer std.sync.Sink.release(move sink)
@@ -141,7 +160,9 @@ priv fn run_server(root: str, addr: std.sys.SocketAddr, bucket: str, group: str,
     let cursor: u64 = 0
     let pending = Group {}
     let offered = false
+    let uploading = false
     loop {
+        if quorum { pump_archive(mut broker,uploads,done,mut uploading)? }
         if compacting {
             if offered && broker.packing.is_none() {
                 let _ = wake.try_send(true)

@@ -164,13 +164,13 @@ priv fn intact(b: Broker, log: Ledger) -> bool needs { std.sys.Fs, http.Client }
     acknowledged == log.ack.len()
 }
 
-priv fn open_voters(mut s: Schedule) needs { std.sys.Fs, http.Client, std.sys.Clock }
+priv fn open_voters(mut s: Schedule, quorum: bool = false) needs { std.sys.Fs, http.Client, std.sys.Clock }
     fails { std.sys.IoError, http.ClientError, InvalidSubject, Corrupt, std.json.Bad } {
     for i in 0..3 {
         let addr = std.sys.SocketAddr.localhost((1111+i).to_u16())
         let stream = Stream { root: "/cluster/${addr.port()}", bucket: "http://sim",
             state: Manifest { width: 1, segments: [], tail: [] } }
-        let b = restore_r3(move stream, addr, "1111,1112,1113")?
+        let b = restore_r3(move stream, addr, "1111,1112,1113",quorum)?
         step_down(mut b.r)
         s.nodes.push(b)
     }
@@ -571,5 +571,57 @@ test "S3 append can publish a verified pack before the worker fallback lands" {
         let (done,_) = catalog(url,src.group)?
         assert done.last==67 && done.packed==64 && !done.cleaning
         assert intact(s.nodes[0],log)
+    }
+}
+
+test "Quorum recovers a lagging tail and fences a delayed catalog swap" {
+    provide { MemoryS3, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, MemoryPeers } {
+        std.sim.Env.seed(5)
+        let group = "1111,1112,1113"
+        let url = "http://sim"
+        std.sys.Fs.create_dir("/cluster")?
+        provision_s3("/cluster",group,url,false,.Quorum)?
+        let s = Schedule {}
+        open_voters(mut s,true)?
+        // A longer foreign generation must not inhibit this majority.
+        s.nodes[2].r.vote.epoch = "foreign"
+        s.nodes[2].r.vote.promised = 999
+        s.nodes[2].r.dir.slots = 100
+        s.nodes[2].r.leader = true
+        std.sim.Env.advance_ns(1000000000)
+        assert turn(mut s,0,1)?
+        assert turn(mut s,0,2)?
+        let job = Upload { group: group.clone(), bucket: url.clone(), committed: 2, next: 1,
+            epoch: s.nodes[0].r.vote.epoch.clone(), root: s.nodes[0].stream.root.clone(),
+            path: s.nodes[0].r.dir.path.clone() }
+        let bucket = Bucket {}
+        StorageLab.exchange(mut bucket)
+        bucket.head = true
+        bucket.fault = .Lost
+        StorageLab.exchange(mut bucket)
+        let lost: Option<Progress> = try archive_slot(job)
+        assert lost is .None
+        assert archive_slot(job)?.last==1
+        let boot = Schedule {}
+        open_voters(mut boot,true)?
+        std.sim.Env.advance_ns(1000000000)
+        let _ = turn(mut boot,0,0)?
+        assert intact(boot.nodes[0],Ledger { ack: [1,2], published: [1,2] })
+        job.next = 2
+        StorageLab.exchange(mut bucket)
+        bucket.head = true
+        bucket.fault = .Delay
+        StorageLab.exchange(mut bucket)
+        let deferred: Option<Progress> = try archive_slot(job)
+        assert deferred is .None
+        std.sys.Fs.create_dir("/restore")?
+        provision_s3("/restore",group,url,true,.Quorum)?
+        StorageLab.exchange(mut bucket)
+        let old = bucket.delayed.pop()?
+        assert put(mut bucket,old)==412
+        StorageLab.exchange(mut bucket)
+        assert archive_slot(job)?.fenced
+        let (head,_) = catalog(url,group,2000,true)?
+        assert head.last==1 && head.epoch!=job.epoch
     }
 }

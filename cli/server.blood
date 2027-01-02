@@ -8,19 +8,21 @@ pub fn main() fails { std.sys.IoError, http.ClientError, std.Malformed, bloodstr
             bloodstream.pack_s3(args[1],args[2],args[3])?
             return
         }
-        if args.len()==4 && (args[0]=="init-s3" || args[0]=="restore-s3") {
-            bloodstream.provision_s3(args[1],args[2],args[3],args[0]=="restore-s3")?
+        let quorum = args.len()==4 && (args[0]=="init-quorum" || args[0]=="restore-quorum")
+        if quorum || (args.len()==4 && (args[0]=="init-s3" || args[0]=="restore-s3")) {
+            bloodstream.provision_s3(args[1],args[2],args[3],args[0]=="restore-s3" || args[0]=="restore-quorum",if quorum { .Quorum } else { .Object })?
             return
         }
         let online = args.len()==5 && args[0]=="r3-compact" && !args[4].is_empty()
-        if online || (args.len() == 4 && args[0] == "init") || ((args.len()==4 || args.len()==5) && args[0]=="r3") {
+        let async_archive = args.len()==5 && args[0]=="r3-quorum" && !args[4].is_empty()
+        if async_archive || online || (args.len() == 4 && args[0] == "init") || ((args.len()==4 || args.len()==5) && args[0]=="r3") {
             let addr = std.sys.SocketAddr.parse("127.0.0.1:${args[2]}")?
             if args[0] == "init" { bloodstream.init_r3(args[1], addr, args[3])? }
-            else { bloodstream.serve(args[1], addr, if args.len()==5 { args[4].clone() } else { "" }, args[3], online)? }
+            else { bloodstream.serve(args[1], addr, if args.len()==5 { args[4].clone() } else { "" }, args[3], online, if async_archive { .Quorum } else { .Object })? }
             return
         }
         if args.len() < 2 || args.len() > 3 {
-            std.sys.Stdio.write_out("Usage: bloodstream-server DIRECTORY PORT [BUCKET_URL]\n       bloodstream-server init DIRECTORY PORT PORT1,PORT2,PORT3\n       bloodstream-server r3 DIRECTORY PORT PORT1,PORT2,PORT3 [S3_PREFIX]\n       bloodstream-server r3-compact DIRECTORY PORT PORT1,PORT2,PORT3 S3_PREFIX\n       bloodstream-server init-s3|restore-s3|pack-s3 EMPTY_ROOT PORT1,PORT2,PORT3 S3_PREFIX\n")?
+            std.sys.Stdio.write_out("Usage: bloodstream-server DIRECTORY PORT [BUCKET_URL]\n       bloodstream-server init DIRECTORY PORT PORT1,PORT2,PORT3\n       bloodstream-server r3 DIRECTORY PORT PORT1,PORT2,PORT3 [S3_PREFIX]\n       bloodstream-server r3-compact|r3-quorum DIRECTORY PORT PORT1,PORT2,PORT3 S3_PREFIX\n       bloodstream-server init-s3|restore-s3|pack-s3|init-quorum|restore-quorum EMPTY_ROOT PORT1,PORT2,PORT3 S3_PREFIX\n")?
             return
         }
         let addr = std.sys.SocketAddr.parse("127.0.0.1:${args[1]}")?
