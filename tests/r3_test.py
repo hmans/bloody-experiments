@@ -250,9 +250,9 @@ def interrupted(c):
 def checkpoint_restart(c):
     leader = c.leader(0)
     expected = []
-    for end in (64, 130, 131):
+    for end in (64, 330, 331):
         for i in range(len(expected), end):
-            # Large snapshots exercise 4 MiB replacement between checkpoints.
+            # The middle run crosses the 256-transition rotation limit.
             value = str(i) + 'x' * 6000
             ack = rpc(leader, 'commit', filter='log', expected=i,
                       batch=[dict(subject='log', payload=value)])
@@ -262,9 +262,9 @@ def checkpoint_restart(c):
         for port in c.ports:
             c.stop(port)
         for port in c.ports:
-            if end == 130:
+            if end == 330:
                 with (c.root / str(port) / 'r3.json').open('ab') as votes:
-                    votes.write(b'R3V2')
+                    votes.write(b'R3D3')
             c.start(port)
         leader = c.leader(end)
         actual = []

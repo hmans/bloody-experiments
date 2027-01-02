@@ -1,11 +1,20 @@
 namespace bloodstream
 
-// A frame is a complete voter snapshot. Its offset, length and body checksum
-// are protected separately so a corrupt length cannot hide a durable vote.
-priv fn vote_frame(vote: Vote, offset: u64) -> std.bytes.Bytes {
-    let body = std.bytes.of_str(std.json.encode(vote))
+// One snapshot followed by transitions. A promise carries forward an open
+// accept. Only a certified advance consumes it. Repair supplies its own value.
+@derive(std.Json)
+priv struct VoteDelta {
+    promised: u64,
+    through: u64,
+    tip: u32,
+    accept: Vec<Write> = [],
+    learn: Vec<Write> = [],
+}
+
+priv fn journal_frame(magic: str, data: str, offset: u64) -> std.bytes.Bytes {
+    let body = std.bytes.of_str(data)
     let out = std.bytes.Bytes.new()
-    out.push_str("R3V2")
+    out.push_str(magic)
     out.push_u64_le(offset)
     out.push_u64_le(body.len())
     out.push_u32_le(std.hash.crc32c(body))
@@ -16,18 +25,38 @@ priv fn vote_frame(vote: Vote, offset: u64) -> std.bytes.Bytes {
 }
 
 priv fn replace_vote(root: str, vote: Vote) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let frame = vote_frame(vote, 0)
+    let frame = journal_frame("R3V3",std.json.encode(vote),0)
+    if frame.len()>8388608 { fail wire_error() }
     std.sys.Fs.write_durable("$root/r3.json", frame.view_of(), .Stable)?
 }
 
-priv fn persist(root: str, vote: Vote) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open("$root/r3.json", .ReadWriteNoFollow)?
+// Publish the backing prefix before removing any transitions. On either
+// side of the atomic rename the surviving journal has all its dependencies.
+priv fn rotate_votes(mut b: Broker) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if b.r.vote.quorum && b.r.dir.archived < b.r.vote.base {
+        let fd = std.sys.Fs.open("${b.stream.root}/chosen",.ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.sync(fd,.Stable)?
+    }
+    flush_suffix(mut b)?
+    replace_vote(b.stream.root,b.r.vote)?
+    b.r.transitions = 0
+}
+
+priv fn persist(mut b: Broker, accept: bool = false, learn: Vec<Write> = [])
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("${b.stream.root}/r3.json", .ReadWriteNoFollow)?
     defer std.sys.Fs.close_quiet(move fd)
     let offset = std.sys.Fs.size(fd)?
     if offset == 0 { fail wire_error() }
-    let frame = vote_frame(vote, offset)
-    if offset + frame.len() > 4194304 {
-        replace_vote(root, vote)?
+    let delta = VoteDelta { promised: b.r.vote.promised, through: slots(b.r),
+        tip: b.r.vote.tip, learn: learn.clone() }
+    if accept { delta.accept = b.r.vote.value.clone() }
+    let frame = journal_frame("R3D3",std.json.encode(delta),offset)
+    // Stagger the expensive replacements across otherwise identical voters.
+    let phase = b.r.vote.id - 1
+    if offset + frame.len() > 8388608 - phase*524288 || b.r.transitions >= 256 - phase*16 {
+        rotate_votes(mut b)?
         return
     }
     let n: u64 = 0
@@ -37,33 +66,79 @@ priv fn persist(root: str, vote: Vote) needs { std.sys.Fs } fails { std.sys.IoEr
         n += written
     }
     std.sys.Fs.sync(fd, .Stable)?
+    b.r.transitions += 1
 }
 
-priv fn read_votes(bytes: [u8]) -> Vote fails { Corrupt, std.json.Bad } {
-    // Migrate the original atomic JSON envelope only after full recovery.
+priv fn advance_vote(mut v: Vote, delta: VoteDelta) fails { Corrupt } {
+    let prior = v.base + v.suffix.len()
+    if delta.promised < v.promised || delta.promised == 0 || delta.through < prior ||
+        (!delta.learn.is_empty() && (!delta.accept.is_empty() || delta.through == prior)) { fail Corrupt {} }
+    let certified = if delta.learn.is_empty() { delta.through } else { delta.through-1 }
+    if certified > prior {
+        if certified != prior+1 || v.slot != certified || v.accepted == 0 ||
+            v.accepted != v.promised || v.value.is_empty() { fail Corrupt {} }
+        v.suffix.push(Record { sequence: certified, subject: "r3.batch", payload: std.json.encode(v.value) })
+    }
+    if !delta.learn.is_empty() {
+        v.suffix.push(Record { sequence: delta.through, subject: "r3.batch", payload: std.json.encode(delta.learn) })
+    }
+    if delta.through > prior {
+        v.slot = 0
+        v.accepted = 0
+        v.value.clear()
+    }
+    v.promised = delta.promised
+    if !delta.accept.is_empty() {
+        if v.accepted == v.promised && std.json.encode(v.value) != std.json.encode(delta.accept) { fail Corrupt {} }
+        v.slot = delta.through+1
+        v.accepted = v.promised
+        v.value = delta.accept.clone()
+    }
+}
+
+// Keep the snapshot's ring anchor and the final certified checksum separate.
+priv fn read_votes(bytes: [u8]) -> (Vote,u32) fails { Corrupt, std.json.Bad } {
+    if bytes.len()>8388608 { fail Corrupt {} }
     if bytes.len() > 0 && bytes[0] == 123 {
         let env = std.json.decode_bytes<Envelope>(bytes)?
         if crc(env.data) != env.checksum { fail Corrupt {} }
-        return std.json.decode<Vote>(env.data)?
+        let old = std.json.decode<Vote>(env.data)?
+        return (old.clone(),old.tip)
     }
     let at: u64 = 0
     let vote = Vote {}
+    let tip: u32 = 0
+    let legacy = false
+    let count: u64 = 0
     while bytes.len() - at >= 28 {
         let header = bytes[at..at + 24]
         if std.hash.crc32c(header) != std.bytes.load_u32_le(bytes, at + 24) ||
-            header[0] != 82 || header[1] != 51 || header[2] != 86 || header[3] != 50 ||
+            header[0] != 82 || header[1] != 51 ||
             std.bytes.load_u64_le(header, 4) != at { fail Corrupt {} }
+        if at==0 { legacy = header[3]==50 }
+        let snapshot = legacy || at==0
+        if header[2] != (if snapshot { 86 } else { 68 }) ||
+            header[3] != (if legacy { 50 } else { 51 }) { fail Corrupt {} }
         let size = std.bytes.load_u64_le(header, 12)
-        if size == 0 || size > 4194304 { fail Corrupt {} }
+        if size == 0 || size > 8388608-at-28 { fail Corrupt {} }
         if size > bytes.len() - at - 28 { break }
         let body = bytes[at + 28..at + 28 + size]
         if std.hash.crc32c(body) != std.bytes.load_u32_le(header, 20) { fail Corrupt {} }
-        let next = std.json.decode_bytes<Vote>(body)?
-        if next.promised < vote.promised || next.accepted > next.promised ||
-            (at > 0 && (next.quorum != vote.quorum || next.group != vote.group || next.epoch != vote.epoch || next.id != vote.id)) { fail Corrupt {} }
-        vote = next
+        if snapshot {
+            let next = std.json.decode_bytes<Vote>(body)?
+            if next.promised < vote.promised || next.accepted > next.promised ||
+                (at > 0 && (next.quorum != vote.quorum || next.group != vote.group || next.epoch != vote.epoch || next.id != vote.id)) { fail Corrupt {} }
+            tip = next.tip
+            vote = next
+        } else {
+            count += 1
+            if count>256 { fail Corrupt {} }
+            let delta = std.json.decode_bytes<VoteDelta>(body)?
+            advance_vote(mut vote,delta)?
+            tip = delta.tip
+        }
         at += 28 + size
     }
     if at == 0 { fail Corrupt {} }
-    vote
+    (vote,tip)
 }
