@@ -9,6 +9,7 @@ blood check
 blood lint
 blood test
 blood build bloodstreamcli.server.main -o bin/bloodstream-server
+blood build bloodychat.app.main --release -o bin/bloodychat-node
 blood build bloodychat.remote.main -o bin/bloodychat
 blood build bloodychat.main -o bloodychat/bloodychat
 blood build bloodstreamcli.main -o bloodstream/bloodstream

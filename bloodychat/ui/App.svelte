@@ -89,6 +89,11 @@
     async function applyFrame(raw) {
       if (socket !== ws) return
       const update = JSON.parse(raw)
+      if (typeof update.available === 'boolean') {
+        offline = !update.available
+        if (offline) resetPresence()
+        return
+      }
       if (update.presence) {
         if (update.presence.room === room && data?.members) {
           online = update.presence.online.filter((who) => data.members.includes(who))
@@ -149,6 +154,27 @@
     data = null
     loaded = false
     connect()
+  }
+
+  async function earlier() {
+    if (busy || offline || !data?.more) return
+    const current = data
+    busy = true
+    try {
+      const first = current.messages[0]
+      const page = await api('earlier', { expected: first.sequence, author: first.actor, id: first.id })
+      if (current !== data) return
+      if (!page.messages) throw Error()
+      const height = feed.scrollHeight
+      data.messages.unshift(...page.messages)
+      data.more = page.more
+      await tick()
+      feed.scrollTop += feed.scrollHeight - height
+    } catch {
+      error = 'Could not load earlier messages.'
+    } finally {
+      busy = false
+    }
   }
 
   async function act(op, target = room) {
@@ -327,7 +353,9 @@
           <div class={['welcome', { empty: !data?.messages?.length }]}>
             {@render drop()}
             <h2>Welcome to #{room}</h2>
-            {#if data?.messages}
+            {#if data?.more}
+              <button class="primary" disabled={busy || offline} onclick={earlier}>Load earlier messages</button>
+            {:else if data?.messages}
               <p>
                 {data.messages.length
                   ? 'This is the start of the conversation.'

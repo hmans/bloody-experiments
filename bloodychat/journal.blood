@@ -6,6 +6,10 @@ priv struct Outcome { head: u64, conflict: bool = false }
 /// Append is single-shot. After an ambiguous result, reconcile from a new
 /// subscription before deciding whether the original post still applies.
 priv service Journal {
+    fn original(key: str, through: u64) -> Option<str> fails { std.sys.IoError }
+    fn earlier(room: str, key: str, before: u64) -> str fails { std.sys.IoError }
+    fn signals(local: str) -> Option<Vec<str>>
+    fn healthy() -> bool
     fn limit(until: u64)
     fn head(cursor: u64, reset: bool) -> u64 fails { std.sys.IoError }
     fn page(start: u64, target: u64) -> Vec<bloodstream.Entry<Fact>> fails { std.sys.IoError }
@@ -17,6 +21,10 @@ priv fn unavailable() -> std.sys.IoError {
 }
 
 priv layer Embedded(move log: bloodstream.Events<Fact>): Journal needs { std.sys.Fs } {
+    fn original(_key: str, _through: u64) -> Option<str> { .None }
+    fn earlier(_room: str, _key: str, _before: u64) -> str { "" }
+    fn signals(_local: str) -> Option<Vec<str>> { .None }
+    fn healthy() -> bool { true }
     fn limit(_until: u64) {}
     let storage: std.sync.Mutex<bloodstream.Events<Fact>> = std.sync.Mutex.new(move log)
     fn head(cursor: u64, _reset: bool) -> u64 { cursor }
@@ -141,6 +149,10 @@ priv fn stream_head(mut s: Session,cursor: u64, reset: bool) -> u64
 }
 
 priv layer Network(state: std.sync.Mutex<Session>): Journal needs { std.sys.Net, std.sys.Clock } {
+    fn original(_key: str, _through: u64) -> Option<str> { .None }
+    fn earlier(_room: str, _key: str, _before: u64) -> str { "" }
+    fn signals(_local: str) -> Option<Vec<str>> { .None }
+    fn healthy() -> bool { true }
     fn limit(until: u64) {
         state.with(|mut s: Session| { s.until = until })
     }

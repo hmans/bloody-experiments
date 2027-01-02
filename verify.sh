@@ -5,6 +5,8 @@ export PATH="$PWD/.venv/bin:$PWD/.context/.blood/bin:$PATH"
 export PYTHONPATH="$PWD" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 export GEORDI_PORT="${GEORDI_PORT:-21860}"
 ./build.sh
+node bloodychat/ui/cluster.mjs
+python3 tests/embedded_failover.py
 python3 bloodflow/test.py
 CORE=bloodflow-small python3 bloodflow/test.py
 python3 bloodychat/demo.py

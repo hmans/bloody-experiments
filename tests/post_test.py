@@ -13,7 +13,7 @@ import r3_test as t
 def build(root, cold=False):
     for name in ('workspace.blood','package.lock'):
         shutil.copy(t.HERE/name,root)
-    for name in ('bloodstream','bloodflow','bloodychat','cli'):
+    for name in ('bloodstream','bloodflow','bloodychat','cli','bloodstone'):
         (root/name).mkdir()
         for src in (t.HERE/name).glob('*.blood'):
             shutil.copy(src,root/name)

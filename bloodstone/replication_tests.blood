@@ -1,0 +1,87 @@
+namespace bloodstone
+
+priv fn test_members() -> Vec<std.sys.SocketAddr> fails { std.Malformed } {
+    let peers: Vec<std.sys.SocketAddr> = []
+    for port in 1..4 { peers.push(std.sys.SocketAddr.parse("127.0.0.1:$port")?) }
+    peers
+}
+
+priv fn discard_voter(move v: Voter) needs { std.sys.Fs } {
+    let Voter { db, .. } = move v
+    close(move db)
+}
+
+test "stone voter promises survive restart and an interrupted promotion has one exact overlap" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.create_dir("/db")?
+        let members = test_members()?
+        let generation = "test-generation-1"
+        let group = membership(members,1,generation)?
+        provision("/db",members,1,generation)?
+        assert !can_open()
+        let reset: Option<()> = try provision("/db",members,1,generation)
+        assert reset is .None
+        let wrong: Option<Ballot> = try load_vote("/db",group,0)
+        assert (wrong is .None)
+        {
+            let v = Voter { db: open_store("/db",false,true)?, vote: load_vote("/db",group,1)?, members: members.clone() }
+            defer discard_voter(move v)
+            recover_voter(mut v)?
+            let accept = Packet { group: group.clone(), op: "accept", from_id: 0, ballot: 3, value: .Some(sample(0)) }
+            assert peer(mut v,accept)?.op=="ok"
+            let other = sample(0)
+            other.key = "different"
+            accept.value = .Some(other)
+            assert peer(mut v,accept)?.op=="reject" && v.db.end.offset==0
+            let prepare = Packet { group: group.clone(), op: "prepare", from_id: 2, ballot: 5 }
+            let reply = peer(mut v,prepare)?
+            assert reply.accepted==3 && reply.value==.Some(sample(0))
+            assert peer(mut v,accept)?.op=="reject"
+        }
+        {
+            let v = Voter { db: open_store("/db",false,true)?, vote: load_vote("/db",group,1)?, members: members.clone() }
+            defer discard_voter(move v)
+            recover_voter(mut v)?
+            assert v.vote.promised==5 && v.vote.accepted==3 && v.vote.value==.Some(sample(0))
+            // Learn a different value from a higher ballot. Crash before retiring the vote.
+            let chosen = sample(0)
+            chosen.key = "chosen"
+            accept_request(mut v,chosen)?
+            assert commit(mut v.db,chosen)?.last==3
+        }
+        let v = Voter { db: open_store("/db",false,true)?, vote: load_vote("/db",group,1)?, members }
+        defer discard_voter(move v)
+        recover_voter(mut v)?
+        assert v.vote.tip.slots==1 && v.vote.tip.position==3 && v.vote.value is .None
+        assert revision(mut v.db,"a")?==2 && revision(mut v.db,"b")?==1
+        assert !check_value(mut v.db,sample(0))?
+        assert check_value(mut v.db,sample(1))?
+    }
+}
+
+test "stone voter refuses missing log, damaged state and mismatched unretired frame" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/db")?
+        let members = test_members()?
+        let group = membership(members,0,"test-generation-2")?
+        provision("/db",members,0,"test-generation-2")?
+        {
+            let v = Voter { db: open_store("/db",false,true)?, vote: load_vote("/db",group,0)?, members }
+            defer discard_voter(move v)
+            v.vote.promised = 3
+            accept_request(mut v,sample(0))?
+            let wrong = sample(0)
+            wrong.key = "unexpected"
+            let _ = commit(mut v.db,wrong)?
+            let result: Option<()> = try recover_voter(mut v)
+            assert result is .None
+        }
+        std.sys.Fs.remove("/db/bloodstone.log")?
+        let attempt: Option<Store> = try open_store("/db",false,true)
+        if move attempt is .Some(db) { close(move db); assert false }
+        assert !std.sys.Fs.exists("/db/bloodstone.log")?
+        std.sys.Fs.write_durable("/db/bloodstone.vote",b"torn",.Stable)?
+        let invalid: Option<Ballot> = try load_vote("/db",group,0)
+        assert invalid is .None
+    }
+}

@@ -1,12 +1,32 @@
 # Bloodflow, Bloodstream, Bloodstone and BloodyChat
 
+Run [BloodyChat with embedded Bloodstone](bloodychat/CLUSTER.md)
+on one machine. Choose one command from the repo root. The first run
+builds the Blood executable with its Svelte UI. Start one persistent node.
+
+```sh
+./chat
+```
+
+Or start three independent voting replicas with separate journals.
+
+```sh
+./chat 3
+```
+
+Open the printed loopback URLs in two browser profiles. Join the same
+room on different replicas. Messages, presence and typing cross nodes.
+This is a trusted-localhost experiment. Use synthetic data.
+
+## Packages and earlier demos
+
 - [Bloodflow](docs/BLOODFLOW.md) routes live messages to interested subscribers.
   Run it [standalone](bloodflow/README.md) or on the Bloodstream port.
 - [Bloodstream](bloodstream/README.md) stores and replays durable events.
   The combined server is `bin/bloodstream-server`.
-- [Bloodstone](bloodstone/README.md) is an embedded single-node event store with atomic transactions.
-- [BloodyChat](bloodychat/README.md) uses Bloodstream for chat history and
-  Bloodflow for presence and typing. Run `bin/bloodychat` for the network app.
+- [Bloodstone](bloodstone/README.md) is an embedded transactional event store with optional three-voter replication.
+- [BloodyChat](bloodychat/README.md) runs as `bin/bloodychat-node` with local or replicated Bloodstone.
+  The earlier `bin/bloodychat` client connects to Bloodstream and Bloodflow.
 
 See [S3 tiering and recovery](docs/S3.md) for a complete three-disk wipe with live BloodyChat clients.
 
@@ -27,7 +47,7 @@ instead, export `CHROME_CHANNEL=chrome` before setup and verification.
 ```
 
 The first build needs network access for the locked Blood packages.
-It bundles the Svelte UI into both chat executables, checks and tests
+It bundles the Svelte UI into the chat executables, checks and tests
 the workspace and builds the standalone brokers and pipeline client.
 Run the build before invoking Blood directly to generate the UI assets.
 

@@ -1,8 +1,46 @@
 # Bloodstone
 
 An embedded Blood event store with one file owner and concurrent writers on a local filesystem. The
-library depends only on the standard library and needs the Fs capability.
-It has no server, subscriptions, remote storage or replication.
+library depends only on the standard library. The single-owner store needs
+Fs. Optional replication adds fixed three-voter consensus with independent
+local journals and an in-process TCP peer listener. See the [embedded
+BloodyChat example](../bloodychat/CLUSTER.md) for the trust and fault model.
+
+## Replicated embedding
+
+Use the `[.Clock, .Fs, .Net]` package capabilities and provide a shareable
+filesystem, networking, clock and live threads as in
+[the entry point](../bloodychat/app.blood). Use private durable directories.
+
+- For one process call `standalone(root)`. To bootstrap three processes,
+  call `provision(root,members,id,generation)` once per empty directory.
+  The ordered addresses and generation must agree. Each index 0–2 is
+  unique. Start with `join_cluster` using the same parameters.
+  Defer `stop_node(move node)`. Never reset a lost voter.
+- `node_commit(node,request)` accepts one complete transaction per slot.
+  It reports a receipt only after the local prefix includes the result.
+  The replicated path uses its own serial proposal order. The group-commit
+  queue below remains an independent single-owner API.
+- After an ambiguous result, use `resolve_commit(node,request)` for the
+  same exact request. It checks a quorum barrier and the local key.
+  If absent, repeat only with the same key and expectations. An earlier
+  attempt might still commit. Treat storage faults as described below.
+- `node_head` is local. For a quorum-confirmed snapshot, call
+  `read_barrier(node)`, then `node_replay(node,cursor)` from `start()`
+  through that event position. Keep the next cursor and apply only
+  whole batches. See [the projection adapter](../bloodychat/stone.blood)
+  and [the WebSocket callback](../bloodychat/chat.blood). For an
+  isolated replica the barrier fails. Never authorize from a stale view.
+- `node_find` looks up a key through a supplied position. `node_before`
+  returns prior events for one aggregate using an anchor key and its
+  first position. Limit returned records and validate access separately.
+  `node_signals` exchanges small optional expiring strings on heartbeats.
+
+A voter belongs to one generation for its lifetime. Reserve
+`bloodstone.vote` (durable consensus state) and `bloodstone.tips`
+(rebuildable prefix index) alongside the journal and cache names.
+Only trusted, non-Byzantine peers may access this protocol. The
+generation prevents accidental group mixing. It provides no authentication.
 
 ## Try it
 

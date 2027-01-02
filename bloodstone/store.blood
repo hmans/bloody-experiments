@@ -1,10 +1,10 @@
 namespace bloodstone
 
-@derive(std.Eq)
+@derive(std.Eq, std.Json)
 pub struct Expect { pub id: str, pub revision: u64 }
-@derive(std.Eq)
+@derive(std.Eq, std.Json)
 pub struct Event { pub id: str, pub kind: str, pub payload: Vec<u8> }
-@derive(std.Eq)
+@derive(std.Eq, std.Json)
 pub struct Request { pub key: str, pub expected: Vec<Expect>, pub events: Vec<Event> }
 
 pub struct Record { pub position: u64, pub revision: u64, pub event: Event }
@@ -143,9 +143,16 @@ pub fn history(mut db: Store, id: str, exhaustive: bool = false) -> History need
 }
 
 pub fn load(mut db: Store, mut h: History) -> Vec<Record> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    load_slice(mut db,mut h,std.u64.MAX)?
+}
+
+priv fn load_slice(mut db: Store, mut h: History, budget: u64) -> Vec<Record> needs { std.sys.Fs }
+    fails { Error, std.sys.IoError } {
     guard(mut db)?
     let out: Vec<Record> = []
-    while h.link!=0 && out.is_empty() {
+    let scanned: u64 = 0
+    while h.link!=0 && out.is_empty() && scanned<budget {
+        scanned += 1
         let link = next_link(db,mut h)
         if link==0 { h.link = 0; break }
         let f = linked(mut db,link)?
@@ -281,15 +288,20 @@ pub fn open_fast(root: str) -> Store needs { std.sys.Fs } fails { Error, std.sys
     open_store(root,true)?
 }
 
-priv fn open_store(root: str, fast: bool) -> Store needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+priv fn open_store(root: str, fast: bool, voter: bool = false) -> Store needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     if root.is_empty() { fail Error.Invalid }
-    let cached = std.sys.Fs.exists("$root/bloodstone.idx")?
+    if std.sys.Fs.exists("$root/bloodstone.vote")?!=voter { fail Error.Invalid }
+    let cached = voter || std.sys.Fs.exists("$root/bloodstone.idx")?
     let fd = std.sys.Fs.open("$root/bloodstone.log",if cached { .ReadWriteNoFollow } else { .ReadWriteCreateNoFollow })?
     let db = Store { control: .None, worker: .None, fd, root: root.clone(), end: start(), last_frame: 0, restored: 0, directory: no_lookup(),
         policy: Policy { events: 0, bytes: 0, saved: start(), automatic: 0, deferred: .None },
         heads: empty_index(), keys: empty_index(), poisoned: false }
     errdefer close(move db)
     std.sys.Fs.lock(db.fd,.ExclusiveNonBlocking)?
+    // A competing initializer could have provisioned this journal
+    // between our first pathname check and acquiring the file lock.
+    if std.sys.Fs.exists("$root/bloodstone.vote")?!=voter ||
+        (!voter && std.sys.Fs.exists("$root/bloodstone.tips")?) { fail Error.Invalid }
     let stat = std.sys.Fs.stat_fd(db.fd)?
     if stat.kind!=.File { fail Error.Invalid }
     if !fast || !restore(mut db,stat)? {
