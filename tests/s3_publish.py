@@ -28,6 +28,63 @@ class Storage(online.Storage):
         super().send_response(code, message)
 
 
+def publish_batches(leader, batches, snapshot):
+    gate = threading.Barrier(len(batches)+1)
+
+    width = len(batches[0][0])
+
+    def publish(items):
+        times = []
+        port = leader
+        failures = collections.Counter()
+        expected = 0
+        gate.wait()
+        for batch in items:
+            body = s.encode(dict(v=1, op='commit', filter=batch[0]['subject'],
+                                 expected=expected, batch=batch))
+            frame = struct.pack('!I', len(body)) + body
+            start = time.monotonic()
+            # No other writer uses this subject. A higher revision
+            # on retry resolves an uncertain commit without duplication.
+            for attempt in range(10):
+                try:
+                    with socket.create_connection(('127.0.0.1', port), timeout=3) as sock:
+                        sock.sendall(frame)
+                        reply = recv(sock)
+                    status = reply['status']
+                except (OSError, struct.error, ValueError):
+                    status = 'unknown'
+                if status == 'ok':
+                    expected = reply['head']
+                    break
+                if attempt and status == 'conflict' and reply['actual'] > expected:
+                    expected = reply['actual']
+                    failures['resolved'] += 1
+                    break
+                failures[status] += 1
+                if status not in ('unknown', 'unavailable'):
+                    raise RuntimeError(reply)
+                port = online.leader()
+            else:
+                raise RuntimeError(failures)
+            times.append((expected//width, (time.monotonic()-start)*1000))
+        return times, failures
+
+    with ThreadPoolExecutor(len(batches)) as pool:
+        jobs = [pool.submit(publish, items) for items in batches]
+        start = time.monotonic()
+        gate.wait()
+        results = [job.result() for job in jobs]
+        end = time.monotonic()
+        state = snapshot()
+    errors = sum((counts for _, counts in results), collections.Counter())
+    ordered = sorted(row for sample, _ in results for row in sample)
+    count = len(ordered)
+    assert [slot for slot, _ in ordered] == list(range(1, count+1))
+    times = sorted(t for _, t in ordered)
+    return state, start, end, ordered, times, errors
+
+
 def measure(binary, enabled, batches):
     s.tags.clear()
     s.sizes.clear()
@@ -46,60 +103,10 @@ def measure(binary, enabled, batches):
                 stdout=subprocess.DEVNULL)
         leader = online.leader(0)
         s.stats.clear()
-        gate = threading.Barrier(len(batches)+1)
-
-        width = len(batches[0][0])
-
-        def publish(items):
-            times = []
-            port = leader
-            failures = collections.Counter()
-            expected = 0
-            gate.wait()
-            for batch in items:
-                body = s.encode(dict(v=1, op='commit', filter=batch[0]['subject'],
-                                     expected=expected, batch=batch))
-                frame = struct.pack('!I', len(body)) + body
-                start = time.monotonic()
-                # No other writer uses this subject. A higher revision
-                # on retry resolves an uncertain commit without duplication.
-                for attempt in range(10):
-                    try:
-                        with socket.create_connection(('127.0.0.1', port), timeout=3) as sock:
-                            sock.sendall(frame)
-                            reply = recv(sock)
-                        status = reply['status']
-                    except (OSError, struct.error, ValueError):
-                        status = 'unknown'
-                    if status == 'ok':
-                        expected = reply['head']
-                        break
-                    if attempt and status == 'conflict' and reply['actual'] > expected:
-                        expected = reply['actual']
-                        failures['resolved'] += 1
-                        break
-                    failures[status] += 1
-                    if status not in ('unknown', 'unavailable'):
-                        raise RuntimeError(reply)
-                    port = online.leader()
-                else:
-                    raise RuntimeError(failures)
-                times.append((expected//width, (time.monotonic()-start)*1000))
-            return times, failures
-
-        with ThreadPoolExecutor(len(batches)) as pool:
-            jobs = [pool.submit(publish, items) for items in batches]
-            start = time.monotonic()
-            gate.wait()
-            results = [job.result() for job in jobs]
-            end = time.monotonic()
-            head = online.head
-            stats = s.stats.copy()
-        errors = sum((counts for _, counts in results), collections.Counter())
-        ordered = sorted(row for sample, _ in results for row in sample)
+        (head, stats), start, end, ordered, times, errors = publish_batches(
+            leader, batches, lambda: (online.head, s.stats.copy()))
         count = len(ordered)
-        assert [slot for slot, _ in ordered] == list(range(1, count+1))
-        times = sorted(t for _, t in ordered)
+        width = len(batches[0][0])
         assert head['last'] == count, (head, count, errors)
         while enabled and (online.head['cleaning'] or count-online.head['packed'] > 64):
             assert time.monotonic()-end < 60
