@@ -7,6 +7,11 @@ recovered 348 files/s, Rust 255 and Go 89. These results describe the three
 implementations on this host. They do not predict cluster performance or
 rank languages.
 
+The [recovery follow-up](RECOVERY.md) measures where replay time goes,
+including chat workloads, optimized JSON libraries and one-sided codec swaps.
+The results and source counts below describe the original PR #13 checkout
+at `1d87281`.
+
 ## Reproduce
 
 Run at repository root on Apple silicon with Xcode command line tools, Python 3,

@@ -81,8 +81,43 @@ fn persist(path: &str, i: usize, batch: Vec<Write>) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "decode"))]
+use serde_json::from_slice;
+#[cfg(not(feature = "encode"))]
+use serde_json::to_string;
+#[cfg(feature = "decode")]
+use sonic_rs::from_slice;
+#[cfg(feature = "encode")]
+use sonic_rs::to_string;
+
+#[derive(Default)]
+struct Phases {
+    read: u128,
+    frame: u128,
+    decode: u128,
+    apply: u128,
+    encode: u128,
+}
+
+fn start() -> Option<Instant> {
+    cfg!(feature = "profile").then(Instant::now)
+}
+
+fn charge(total: &mut u128, t: Option<Instant>) {
+    if let Some(t) = t {
+        *total += t.elapsed().as_nanos();
+    }
+}
+
+fn batch_json(batch: &[Write], phases: &mut Phases) -> String {
+    let t = start();
+    let encoded = to_string(batch).unwrap();
+    charge(&mut phases.encode, t);
+    encoded
+}
+
 impl Vote {
-    fn advance(&mut self, d: Delta) {
+    fn advance(&mut self, d: Delta, phases: &mut Phases) {
         let prior = self.base + self.suffix.len() as u64;
         assert!(d.promised >= self.promised && d.promised != 0 && d.through >= prior);
         let mut certified = d.through;
@@ -101,14 +136,14 @@ impl Vote {
             self.suffix.push(Record {
                 sequence: certified,
                 subject: "r3.batch".into(),
-                payload: serde_json::to_string(&self.value).unwrap(),
+                payload: batch_json(&self.value, phases),
             });
         }
         if !d.learn.is_empty() {
             self.suffix.push(Record {
                 sequence: d.through,
                 subject: "r3.batch".into(),
-                payload: serde_json::to_string(&d.learn).unwrap(),
+                payload: batch_json(&d.learn, phases),
             });
         }
         if d.through > prior {
@@ -118,7 +153,10 @@ impl Vote {
         }
         self.promised = d.promised;
         if !d.accept.is_empty() {
-            assert!(self.accepted != self.promised || self.value == d.accept);
+            assert!(
+                self.accepted != self.promised
+                    || batch_json(&self.value, phases) == batch_json(&d.accept, phases)
+            );
             self.slot = d.through + 1;
             self.accepted = self.promised;
             self.value = d.accept;
@@ -126,7 +164,8 @@ impl Vote {
     }
 }
 
-fn replay(path: &str) -> io::Result<(Vote, u32)> {
+fn replay(path: &str, phases: &mut Phases) -> io::Result<(Vote, u32)> {
+    let t = start();
     let mut f = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -135,11 +174,13 @@ fn replay(path: &str) -> io::Result<(Vote, u32)> {
     assert!(info.is_file() && info.len() <= LIMIT as u64);
     let mut data = vec![0; info.len() as usize];
     f.read_exact(&mut data)?;
+    charge(&mut phases.read, t);
     let mut vote: Option<Vote> = None;
     let mut tip = 0;
     let mut at = 0;
     let mut count = 0;
     while data.len() - at >= 28 {
+        let t = start();
         let h = &data[at..at + 28];
         let magic = if at == 0 { b"R3V3" } else { b"R3D3" };
         assert!(
@@ -155,17 +196,25 @@ fn replay(path: &str) -> io::Result<(Vote, u32)> {
         }
         let body = &data[at + 28..end];
         assert!(crc32c(body).to_le_bytes() == h[20..24]);
+        charge(&mut phases.frame, t);
+        let t = start();
         if let Some(v) = &mut vote {
             count += 1;
             assert!(count <= 256);
-            let d: Delta = serde_json::from_slice(body)?;
+            let d: Delta = from_slice(body).unwrap();
+            charge(&mut phases.decode, t);
+            let t = start();
             tip = d.tip;
-            v.advance(d);
+            v.advance(d, phases);
+            charge(&mut phases.apply, t);
         } else {
-            let v: Vote = serde_json::from_slice(body)?;
+            let v: Vote = from_slice(body).unwrap();
+            charge(&mut phases.decode, t);
+            let t = start();
             assert!(v.accepted <= v.promised);
             tip = v.tip;
             vote = Some(v);
+            charge(&mut phases.apply, t);
         }
         at = end;
     }
@@ -177,6 +226,7 @@ fn main() -> io::Result<()> {
     let path = format!("{}/r3.json", args[2]);
     let mut times = vec![];
     let begin;
+    let mut phases = Phases::default();
     if args[1] == "append" {
         let batches: Vec<Vec<Write>> =
             serde_json::from_slice(&fs::read(format!("{}/input", args[2]))?)?;
@@ -191,7 +241,7 @@ fn main() -> io::Result<()> {
         begin = Instant::now();
         for _ in 0..runs {
             let start = Instant::now();
-            let (v, tip) = replay(&path)?;
+            let (v, tip) = replay(&path, &mut phases)?;
             times.push(start.elapsed().as_nanos());
             if args[1] == "verify" {
                 println!("{}\n{tip}", serde_json::to_string(&v)?);
@@ -201,5 +251,15 @@ fn main() -> io::Result<()> {
     }
     println!("{}", begin.elapsed().as_nanos());
     println!("{}", serde_json::to_string(&times)?);
+    if cfg!(feature = "profile") {
+        println!(
+            "{} {} {} {} {}",
+            phases.read,
+            phases.frame,
+            phases.decode,
+            phases.apply - phases.encode,
+            phases.encode
+        );
+    }
     Ok(())
 }

@@ -24,7 +24,7 @@ for lang, source, check, build, env in (
             for name in ("workspace.blood", "package.lock"):
                 shutil.copy(stage / name, root)
         else:
-            for name in (source, "go.mod", "go.sum", "Cargo.toml", "Cargo.lock"):
+            for name in (source, "profile_false.go", "go.mod", "go.sum", "Cargo.toml", "Cargo.lock"):
                 shutil.copy(here / name, root)
         for state in ("clean", "edit"):
             if state == "edit":

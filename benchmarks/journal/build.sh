@@ -36,6 +36,8 @@ fi
 (cd "$src" && blood build bloodstream.main --release -o "$out/blood")
 if [ "${1:-}" = --test ]; then
     (cd "$src" && blood check && blood test)
+fi
+if [ "${1:-}" = --test ] || [ "${1:-}" = --recovery ]; then
     mkdir "$src/cli"
     cp cli/package.blood cli/server.blood "$src/cli"
     sed -i "" 's/"bloodflow"/"bloodflow", "cli"/' "$src/workspace.blood"
@@ -46,3 +48,32 @@ go build -o "$out/go" .
 cargo build --locked --release --target-dir "$out/target"
 cp "$out/target/release/journal" "$out/rust"
 cc -dynamiclib -o "$out/probe.dylib" probe.c
+if [ "${1:-}" = --recovery ]; then
+    cc -dynamiclib -o "$out/alloc.dylib" alloc.c
+    sed -i "" 's/, "cli"//' "$src/workspace.blood"
+    python3 instrument.py "$src/bloodstream"
+    (cd "$src" && blood build bloodstream.main --release -o "$out/blood-profile")
+    for mode in default decode encode both; do
+        suffix="-$mode"
+        flags="-X main.codec=$mode"
+        features="$mode"
+        case "$mode" in
+            default) suffix="" flags="" features="" ;;
+            both) features="decode,encode" ;;
+        esac
+        for profile in plain profile; do
+            tags=""
+            if [ "$mode" != default ]; then tags=sonic; fi
+            if [ "$profile" = profile ]; then
+                tags="$tags profile"
+                suffix="$suffix-profile"
+                features="$features profile"
+            elif [ "$mode" = default ]; then
+                continue
+            fi
+            go build -tags "$tags" -ldflags "$flags" -o "$out/go$suffix" .
+            cargo build --locked --release --features "$features" --target-dir "$out/target"
+            cp "$out/target/release/journal" "$out/rust$suffix"
+        done
+    done
+fi

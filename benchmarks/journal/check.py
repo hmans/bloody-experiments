@@ -22,7 +22,7 @@ def frame(at, body, magic=b"R3D3", size=None):
     return head + struct.pack("<I", crc(head)) + body
 
 
-def check(root):
+def check(root, readers=LANGS):
     path = root / "r3.json"
     data = batches(3, 2, 64)
     data[0][0]["payload"] = "a&b<>ß🐝" + "x"*53
@@ -52,7 +52,7 @@ def check(root):
             assert path.read_bytes() == logs[1 if fail else -1]
             if not fail:
                 written = path.read_bytes()
-                for reader in LANGS:
+                for reader in readers:
                     assert call(root, reader, "verify") == expected(snapshot, data)
 
         # Also boot the unmodified production recovery path on a separate copy.
@@ -65,7 +65,7 @@ def check(root):
 
     def verify(raw, want=None):
         path.write_bytes(raw)
-        for reader in LANGS:
+        for reader in readers:
             result = call(root, reader, "verify", fail=want is None)
             assert result == want, (reader, len(raw), result)
 
@@ -82,6 +82,10 @@ def check(root):
                 frame(at+1, b"x"), frame(at, b"x", b"R3V3"), frame(at, b"{")):
         verify(first + bad)
     verify(bytes(LIMIT+1))
+    verify(frame(0, b'{"suffix":[{}]}', b"R3V3"))
+    verify(first + frame(at, b'{"promised":3,"through":0,"tip":8,"learn":null}'))
+    verify(first + frame(at, b'{"promised":3,"through":0,"tip":8,'
+                             b'"accept":[{"subject":"a","payload":"\xff"}]}'))
 
     for key in ("promised", "through", "tip", "accept", "learn"):
         obj = dict(promised=3, through=0, tip=8, accept=[], learn=[])
@@ -113,8 +117,9 @@ def check(root):
     path.unlink()
     path.symlink_to(root / "input")
     for lang in LANGS:
-        for mode in ("append", "verify"):
-            call(root, lang, mode, fail=True)
+        call(root, lang, "append", fail=True)
+    for reader in readers:
+        call(root, reader, "verify", fail=True)
 
 
 if __name__ == "__main__":
