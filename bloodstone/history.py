@@ -33,7 +33,7 @@ def report(line):
     elif fields[0] == "read":
         _, kind, mode, samples = line.split(maxsplit=3)
         print(f"{kind} {mode} n={len(json.loads(samples))} p50/p99 ms {percentiles(samples, 6)}", flush=True)
-    elif fields[0] in ("verified", "restored", "publications"):
+    elif fields[0] in ("trial", "drain", "verified", "restored", "publications"):
         print(line.strip())
     else:
         print(fields[0], f"{int(fields[1]) / 1e9:.3f}s", flush=True)

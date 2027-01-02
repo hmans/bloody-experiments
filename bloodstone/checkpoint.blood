@@ -55,6 +55,18 @@ priv fn write_words(fd: std.os.Fd, words: Vec<u64>, crc: u32) -> u32
     check
 }
 
+priv fn write_filter(fd: std.os.Fd, idx: Index, crc: u32) -> u32
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let check = crc
+    let at: u64 = 0
+    while at<idx.words {
+        let block = std.sync.Shared.with_mutex(idx.bits) { mut bits => bits.slice(at,at+8192) }
+        check = write_words(fd,block,check)?
+        at += 8192
+    }
+    check
+}
+
 priv fn cache_header(db: Store) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let stat = std.sys.Fs.stat_fd(db.fd)?
     let h = std.bytes.Bytes.new()
@@ -65,7 +77,7 @@ priv fn cache_header(db: Store) -> std.bytes.Bytes needs { std.sys.Fs } fails { 
     h.push_u64_le(db.end.offset)
     h.push_u64_le(db.end.last)
     h.push_u64_le(db.last_frame)
-    h.push_u64_le(db.heads.bits.len())
+    h.push_u64_le(db.heads.words)
     h.push_u64_le(stamp(stat))
     h.push_u64_le(anchor(db.fd,0,db.end,false)?)
     h.push_u64_le(anchor(db.fd,db.last_frame,db.end,true)?)
@@ -90,9 +102,9 @@ priv fn write_contents(db: Store, fd: std.os.Fd, h: std.bytes.Bytes) needs { std
     std.sys.Fs.write_all(fd,h.view_of())?
     let crc = std.hash.crc32c(h.view_of())
     crc = write_words(fd,db.heads.buckets,crc)?
-    crc = write_words(fd,db.heads.bits,crc)?
+    crc = write_filter(fd,db.heads,crc)?
     crc = write_words(fd,db.keys.buckets,crc)?
-    crc = write_words(fd,db.keys.bits,crc)?
+    crc = write_filter(fd,db.keys,crc)?
     if db.directory.through!=0 {
         let marker = std.bytes.Bytes.new()
         marker.push_u64_le(db.directory.through)
@@ -111,10 +123,10 @@ priv fn large_history(len: u64) -> bool { len>=2147483648 }
 // New databases start small. Pay for a single verified rebuild when
 // publishing the first large checkpoint. Never repair on a live handle.
 priv fn prepare_indexes(mut db: Store, large: bool) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    if !large || db.heads.bits.len()==2097152 { return }
+    if !large || db.heads.words==2097152 { return }
     let end = db.end
-    db.heads = index(true)
-    db.keys = index(true)
+    reset_index(mut db.heads,true)
+    reset_index(mut db.keys,true)
     db.end = start()
     db.last_frame = 0
     recover(mut db,false)?
@@ -127,9 +139,14 @@ pub fn checkpoint(mut db: Store) needs { std.sys.Fs } fails { Error, std.sys.IoE
 }
 
 priv fn publish_checkpoint(mut db: Store, sync_log: bool) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if db.worker is .Some(_) { fail Error.Invalid }
     guard(mut db)?
     errdefer { db.poisoned = true }
     prepare_indexes(mut db,large_history(db.end.offset))?
+    persist(mut db,sync_log)?
+}
+
+priv fn persist(mut db: Store, sync_log: bool) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let path = "${db.root}/bloodstone.idx"
     let temp = "$path.next"
     if sync_log { std.sys.Fs.sync(db.fd,.Stable)? }
@@ -200,13 +217,13 @@ priv fn restore(mut db: Store, stat: std.sys.Stat) -> bool
     let end = Cursor { offset: std.bytes.load_u64_le(h,28), last: std.bytes.load_u64_le(h,36) }
     let tail = std.bytes.load_u64_le(h,44)
     if end.offset==0 || tail>=end.offset || end.last==0 || end.last>end.offset { return false }
-    db.heads = index(words==2097152)
-    db.keys = index(words==2097152)
+    reset_index(mut db.heads,words==2097152)
+    reset_index(mut db.keys,words==2097152)
     let scan = Scan { offset: 84, crc: std.hash.crc32c(h), valid: true }
     read_words(fd,mut scan,mut db.heads.buckets,tail+1,true)?
-    read_words(fd,mut scan,mut db.heads.bits,0,false)?
+    std.sync.Shared.with_mutex(db.heads.bits) { mut bits => read_words(fd,mut scan,mut bits,0,false)? }
     read_words(fd,mut scan,mut db.keys.buckets,tail+1,true)?
-    read_words(fd,mut scan,mut db.keys.bits,0,false)?
+    std.sync.Shared.with_mutex(db.keys.bits) { mut bits => read_words(fd,mut scan,mut bits,0,false)? }
     let dir = no_lookup()
     if indexed {
         let marker = std.sys.Fs.read_exact_at(fd,scan.offset,8)?

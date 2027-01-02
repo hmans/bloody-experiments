@@ -144,7 +144,7 @@ the lifetime of the handle. Failure poisons the handle. An interrupted
 publication can leave an older checkpoint or an ignored temporary file.
 The journal format and commit acknowledgement rules are unchanged.
 
-Publication runs synchronously on the owner. A store
+Manual and foreground automatic publication run on the owner. A store
 grown from empty promotes its small filters on the first checkpoint at
 or above 2 GiB. This one-time rebuild checks the entire log under the
 writer lock with tail repair disabled. Later checkpoints stream the
@@ -178,6 +178,8 @@ store is stopped, then perform a full open before using checkpoints again.
 This does not replace the storage-error recovery procedure above.
 
 ### Automatic publication and failure handling
+
+This section covers foreground mode. See [background maintenance](#background-maintenance) for the worker contract.
 
 Call `automatic_checkpoints(mut db)` once per handle to enable publication
 after 65,536 new events or 256 MiB of new journal data, whichever comes
@@ -223,9 +225,8 @@ BSC1 checkpoints and existing BST1 journals remain readable.
 
 **Only the indexed prefix is accelerated.** `lookup_bytes(db)` reports
 its end offset. Newer links are scanned normally, even after later
-automatic or manual checkpoints. Those checkpoints carry forward the
-same directory. Rebuild the pages separately when suffix scans become
-expensive. A missing, truncated, corrupt or overfull page falls back to
+foreground automatic or manual checkpoints. Background maintenance extends
+coverage after each publication. A missing, truncated or corrupt page falls back to
 the original chain. A full open followed by a checkpoint without another
 lookup build publishes BSC1 without the directory.
 
@@ -239,7 +240,112 @@ Loads also skip definite Bloom misses and stop at a matching expectation
 of revision zero. Pass `true` as the final argument to `history` or
 `load_all` for the original exhaustive chain traversal.
 
+A full base page links to disk overflow blocks through the checkpoint
+directory. Each additional 4 KiB block holds a CRC-covered predecessor,
+bucket and up to 255 entries. Readers verify occupied bytes, exact
+cursor position and strictly decreasing links. A history resumes in
+its last verified block. A bad block switches the rest of that history
+to journal traversal. Old BSC2 readers see an out-of-range count and
+use the journal. Beyond roughly 64 GiB of overflow slots, newly
+unrepresentable buckets use that same fallback. Storage grows with
+expectations. A lookup can still visit every block in its bucket.
+CRC32C detects accidental damage and provides no tamper protection.
+
+## Background maintenance
+
+On native hosts, provide a shareable filesystem and dedicated threads,
+for example `provide { std.sys.Host, std.sys.Threads.Live }`. Use one
+exclusive store owner. Use an existing private directory with a stable
+absolute path. Keep the directory, journal, sidecars and temporary names
+under this owner's control. The lock is advisory. External writers,
+renames, hard links and path substitution violate this contract.
+
+This example takes a request on the owner. For a service, put the
+`serve` call shown above in place of the commit. Release all clients
+and let the owner finish serving before shutdown.
+
+```blood
+let db = bloodstone.open_fast(root)?
+defer bloodstone.close(move db)
+bloodstone.start_maintenance(mut db,8192,268435456)?
+let receipt = bloodstone.commit(mut db,request)?
+let status = bloodstone.progress(mut db)?
+let lag = status.durable-status.saved
+let final = bloodstone.finish_maintenance(mut db)?
+```
+
+- Choose `open` for full validation or accept the immutable-prefix
+  requirement of `open_fast`. Start maintenance **before admitting
+  writers**. It reserves both large filters up front. A small-filter
+  handle needs a one-time synchronous verified promotion at startup,
+  even with an older small checkpoint. Promotion cannot repair the log.
+  A failed promotion poisons the handle. Failure to spawn releases the
+  extra resources. A successfully opened handle retains its lock.
+- Startup submits any existing history for a background audit and
+  catch-up. Empty stores begin indexing automatically at the first
+  threshold or drain. Default thresholds are 65,536 new events or
+  256 MiB since submission. Zero disables its trigger. The example
+  lowers the event threshold for shorter recovery. There is no timer.
+  `automatic_checkpoints` changes the thresholds. Finish or cancel
+  before manual publication, a manual lookup build or starting again.
+- After stable journal sync the owner copies the two exact bucket
+  tables (1 MiB total) and cursor only when a snapshot is due. One
+  dedicated thread processes one snapshot with at most one newer
+  pending replacement and a single wake token. The live and worker
+  indexes share 32 MiB of monotonic Bloom filters. The worker copies
+  64 KiB under a mutex and releases it before encoding and I/O. Later
+  bits can cause extra disk checks. They cannot hide a prefix match.
+  A saved cursor or page directory advances only after publication.
+- The worker checks page CRCs at startup. It rebuilds missing or damaged
+  pages, old overflow sentinels and the 8 to 256 slot layout change
+  at 16 MiB using a temporary file. Otherwise it reads only the new
+  frames, fills unused slots, stable-syncs the pages, then publishes
+  the checkpoint by stable file sync, rename and directory sync.
+  Interrupted slots outside the old counts have no effect. Any old
+  root that fails validation after a replacement uses journal traversal.
+- Call `progress(mut db)` on the owner between operations. It polls
+  for errors and returns event positions, submitted and completed
+  snapshots, replacements, and maximum observed event lag at write
+  scheduling points. `automatic_count` covers synchronous mode only.
+  `lookup_bytes` reports the latest harvested page coverage. Memory
+  stays bounded if the worker falls behind. Recovery time and lag can
+  grow without bound if storage cannot keep up. Poll between batches
+  if monitoring is needed during a long service session.
+- `finish_maintenance` submits the remaining stable tail, joins even on
+  failure, disables automatic publication and returns final progress on
+  success. `cancel_maintenance` drops pending work and joins. Scans
+  check for cancellation every 256 frames or buckets and between
+  overflow blocks. A sync or publication already under way can finish.
+  Neither operation releases the journal lock. Always defer `close`,
+  which cancels and joins before unlocking and discards any worker
+  error. Use explicit finish to observe failures. Shutdown can wait on
+  filesystem I/O. Cancellation of a client or service task cannot
+  transfer ownership to the worker.
+
+### Background failures
+
+Journal sync remains the durability boundary. A worker fault observed
+before a group returns suppresses that group's receipts. An error
+reported later cannot revoke earlier receipts. Poll, the next guarded
+operation or explicit finish reports the failure. Treat unacknowledged
+outcomes as unknown and retry identical keys only after safe recovery.
+
+- A named resource error confined to staging `bloodstone.idx.next`
+  defers maintenance. Durable writes can continue. Check
+  `checkpoint_deferred` after polling. Finish joins and reports the
+  staging error. Fix the cause, then restart maintenance on the same
+  healthy handle. Reconfiguring thresholds alone cannot restart a
+  stopped thread.
+- Treat page I/O failures, journal faults, staging EIO, integrity errors,
+  rename and directory sync failures as fatal. Discard the poisoned
+  handle. For writeback EIO, repair storage and restore a known durable
+  copy as described above. A missing or invalid read cache alone can
+  use BST1 and be rebuilt. A stale cache after restoring a backup must
+  be discarded before fast open.
+
 ## Verify and measure
+
+See [background publication and hot-room results](MAINTENANCE.md).
 
 See [paired lookup and automatic checkpoint results](LOOKUP.md).
 
@@ -250,6 +356,7 @@ opt-in large run with 1, 8 and 64 writers.
 ```sh
 .context/.blood/bin/blood test -k stone --release --guard
 python3 bloodstone/crash.py
+python3 bloodstone/maintenance.py
 python3 bloodstone/bench.py
 ```
 

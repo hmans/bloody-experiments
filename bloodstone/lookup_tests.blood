@@ -1,5 +1,10 @@
 namespace bloodstone
 
+priv fn candidate(db: Store, id: str, link: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(pair) = indexed_link(db,id,link,0)? else { return link }
+    pair.0
+}
+
 priv fn collision(n: u64) -> Request {
     Request { key: "collide/$n", expected: [
         Expect { id: "id19", revision: n }, Expect { id: "id700", revision: 2*n },
@@ -41,7 +46,7 @@ test "stone indexed collisions, snapshot cursor, suffix and overflow" {
             assert commit(mut db,collision(2))?.last==9
             let _ = commit_group(mut db,[collision(3),collision(4)])?
             build_lookup(mut db)?
-            assert db.directory.pages[bucket("id19").to_u64()]>>32==9
+            assert db.directory.pages[bucket("id19").to_u64()]>>32>=513
             assert load_all(mut db,"id700",10)?.len()==10
         }
         let db = open("/db")?

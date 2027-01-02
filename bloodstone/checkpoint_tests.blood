@@ -136,14 +136,14 @@ test "stone growth rebuild preserves key links and revisions" {
             let _ = commit_group(mut db,[sample(0),sample(1)])?
             assert !large_history(2147483647) && large_history(2147483648)
             prepare_indexes(mut db,true)?
-            assert db.keys.bits.len()==2097152 && db.heads.bits.len()==2097152
+            assert db.keys.words==2097152 && db.heads.words==2097152
             assert commit(mut db,sample(0))?.first==1 && revision(mut db,"a")?==4
             assert commit(mut db,sample(2))?.last==9
             checkpoint(mut db)?
         }
         let after = open_fast("/db")?
         defer close(move after)
-        assert restored_position(after)==9 && after.heads.bits.len()==2097152
+        assert restored_position(after)==9 && after.heads.words==2097152
         assert revision(mut after,"a")?==6 && commit(mut after,sample(1))?.last==6
     }
 }

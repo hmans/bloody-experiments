@@ -18,6 +18,8 @@ pub struct Conflict { pub id: str, pub actual: u64 }
 pub enum Error { Invalid, Limit, ReusedKey, Corrupt, Closed }
 
 pub linear struct Store {
+    priv control: Option<std.sync.Shared<std.sync.Mutex<Mailbox>>>,
+    priv worker: Option<Worker>,
     priv fd: std.os.Fd,
     priv root: str,
     priv last_frame: u64,
@@ -32,7 +34,11 @@ pub linear struct Store {
 
 pub fn start() -> Cursor { Cursor { offset: 0, last: 0 } }
 pub fn close(move db: Store) needs { std.sys.Fs } {
-    let Store { fd, .. } = move db
+    let Store { fd, heads, keys, worker, control, .. } = move db
+    if move worker is .Some(w) { let _ = join_worker(move w) }
+    release_control(move control)
+    drop_index(move heads)
+    drop_index(move keys)
     std.sys.Fs.close_quiet(move fd)
 }
 
@@ -60,6 +66,7 @@ priv fn publish(mut db: Store, f: Frame) {
 }
 
 priv fn guard(mut db: Store) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let _ = harvest(mut db)?
     if db.poisoned { fail Error.Closed }
     db.poisoned = true
     if std.sys.Fs.size(db.fd)? != db.end.offset { fail Error.Corrupt }
@@ -128,18 +135,18 @@ pub fn replay(mut db: Store, cursor: Cursor) -> Option<Batch> needs { std.sys.Fs
 
 /// Newest transaction first, chronological within a transaction. Stop at
 /// the first transaction with matching events, skipping bucket collisions.
-pub struct History { priv id: str, priv link: u64, priv exhaustive: bool }
+pub struct History { priv id: str, priv link: u64, priv exhaustive: bool, priv direct: bool, priv fallback: bool, priv resume: u64, priv width: u64 }
 pub fn history(mut db: Store, id: str, exhaustive: bool = false) -> History needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     guard(mut db)?
     let link = if exhaustive || possible(db.heads,id) { db.heads.buckets[bucket(id).to_u64()] } else { 0 }
-    History { id: id.clone(), link, exhaustive }
+    History { id: id.clone(), link, exhaustive, direct: false, fallback: false, resume: 0, width: 0 }
 }
 
 pub fn load(mut db: Store, mut h: History) -> Vec<Record> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     guard(mut db)?
     let out: Vec<Record> = []
     while h.link!=0 && out.is_empty() {
-        let link = if h.exhaustive { h.link } else { candidate(db,h.id,h.link) ?? h.link }
+        let link = next_link(db,mut h)
         if link==0 { h.link = 0; break }
         let f = linked(mut db,link)?
         let next = prior_head(mut db,f,bucket(h.id))?
@@ -147,6 +154,9 @@ pub fn load(mut db: Store, mut h: History) -> Vec<Record> needs { std.sys.Fs } f
             if !h.exhaustive && e.id==h.id && e.revision==0 { next = 0 }
         }
         for r in move records(f) { if r.event.id==h.id { out.push(r) } }
+        // After a hit try its immediate predecessor directly. This
+        // avoids rescanning overflow blocks for consecutive room events.
+        h.direct = !out.is_empty()
         h.link = next
     }
     out
@@ -204,6 +214,11 @@ priv fn flush(mut db: Store, offset: u64, publishing: bool -> () from { publishi
     db.poisoned = true
     std.sys.Fs.sync(db.fd,.Stable)?
     db.poisoned = false
+    if db.worker is .Some(_) {
+        schedule(mut db,false)
+        let _ = harvest(mut db)?
+        return
+    }
     if due(db) {
         publishing(true)
         publish_checkpoint(mut db,false)?
@@ -270,9 +285,9 @@ priv fn open_store(root: str, fast: bool) -> Store needs { std.sys.Fs } fails { 
     if root.is_empty() { fail Error.Invalid }
     let cached = std.sys.Fs.exists("$root/bloodstone.idx")?
     let fd = std.sys.Fs.open("$root/bloodstone.log",if cached { .ReadWriteNoFollow } else { .ReadWriteCreateNoFollow })?
-    let db = Store { fd, root: root.clone(), end: start(), last_frame: 0, restored: 0, directory: no_lookup(),
+    let db = Store { control: .None, worker: .None, fd, root: root.clone(), end: start(), last_frame: 0, restored: 0, directory: no_lookup(),
         policy: Policy { events: 0, bytes: 0, saved: start(), automatic: 0, deferred: .None },
-        heads: Index { buckets: [], bits: [] }, keys: Index { buckets: [], bits: [] }, poisoned: false }
+        heads: empty_index(), keys: empty_index(), poisoned: false }
     errdefer close(move db)
     std.sys.Fs.lock(db.fd,.ExclusiveNonBlocking)?
     let stat = std.sys.Fs.stat_fd(db.fd)?

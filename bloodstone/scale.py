@@ -55,7 +55,7 @@ def show(log):
     return stat.st_size
 
 
-def second_phase(root, lookup=False):
+def second_phase(root, lookup=False, maintenance=False):
     log = Path(root, "bloodstone.log")
     start = time.monotonic()
     extend(root, COUNT)
@@ -64,6 +64,24 @@ def second_phase(root, lookup=False):
     if size < 100_000_000_000:
         raise RuntimeError("undersized log")
     history.run(root, "checkpoint")
+    if maintenance:
+        space(48)
+        history.run(root, "catchup")
+        if show(log) != size:
+            raise RuntimeError("index changed history")
+        for mode in ("maintenance", "tuned", "room", "overflow", "new-room"):
+            space(48)
+            history.run(root, mode)
+            final = show(log)
+            if final <= size:
+                raise RuntimeError("no new transactions")
+            verify = "maint-verify" if mode == "maintenance" else mode + "-verify"
+            history.run(root, verify)
+            if show(log) != final:
+                raise RuntimeError("verification changed history")
+            size = final
+        show(Path(root, "bloodstone.pages"))
+        return
     if lookup:
         space(48)
         history.run(root, "index")
@@ -93,7 +111,9 @@ def second_phase(root, lookup=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--lookup", action="store_true", help="measure aggregate reads and checkpoint pauses")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--maintenance", action="store_true", help="measure background maintenance and overflow")
+    modes.add_argument("--lookup", action="store_true", help="measure aggregate reads and checkpoint pauses")
     args = parser.parse_args()
     if sys.platform != "darwin":
         sys.exit("This sparse fixture uses Darwin F_PUNCHHOLE")
@@ -108,8 +128,8 @@ if __name__ == "__main__":
         print(f"build {time.monotonic()-start:.3f}s", flush=True)
         log = Path(root, "bloodstone.log")
         dense = show(log)
-        if not args.lookup:
+        if not args.lookup and not args.maintenance:
             history.run(root, "dense")
         if show(log) != dense:
             raise RuntimeError("verification changed dense fixture")
-        second_phase(root, args.lookup)
+        second_phase(root, args.lookup, args.maintenance)

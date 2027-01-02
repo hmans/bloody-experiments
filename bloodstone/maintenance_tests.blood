@@ -1,0 +1,241 @@
+namespace bloodstone
+
+test "stone maintenance extends occupied slots and retries an interrupted suffix" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/db")?
+        {
+            let db = open("/db")?
+            defer close(move db)
+            let _ = commit(mut db,sample(0))?
+            build_lookup(mut db)?
+            let old = db.directory.clone()
+            let _ = commit(mut db,sample(1))?
+            maintain_pages(mut db,true)?
+            let next = db.directory.clone()
+            db.directory = old
+            // Crash before replacing the checkpoint. The old prefix
+            // verifies independently of the unreferenced suffix.
+            assert candidate(db,"a",1)?==1
+            assert load_all(mut db,"a",4)?.len()==4
+            maintain_pages(mut db,true)?
+            assert db.directory.pages==next.pages
+            checkpoint(mut db)?
+        }
+        let db = open_fast("/db")?
+        defer close(move db)
+        assert restored_position(db)==6 && db.directory.through==db.end.offset
+        let path = "/db/bloodstone.pages"
+        let pages = db.directory.pages.clone()
+        {
+            let fd = std.sys.Fs.open(path,.ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert std.sys.Fs.write_at(fd,bucket("a").to_u64()*128,b"broken")?==6
+        }
+        maintain_pages(mut db,true)?
+        assert db.directory.pages==pages && load_all(mut db,"a",4)?.len()==4
+        std.sys.Fs.remove(path)?
+        maintain_pages(mut db,true)?
+        assert std.sys.Fs.exists(path)? && db.directory.pages==pages
+    }
+}
+
+test "stone promotion sync error poisons even after successful chain reads" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(193)
+        std.sys.Fs.create_dir("/db")?
+        let db = open("/db")?
+        defer close(move db)
+        let _ = commit_group(mut db,[sample(0),sample(1)])?
+        // Open syncs twice. Two frames and their stable sync precede promotion.
+        std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 6, space: 0 })
+        let done: Option<()> = try promote(mut db)
+        assert done is .None && db.poisoned && rejected(mut db,sample(2))
+        let status: Option<Progress> = try progress(mut db)
+        assert status is .None
+    }
+}
+
+test "stone worker page failure leaves stable journal and prior checkpoint" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(193)
+        std.sys.Fs.create_dir("/db")?
+        {
+            let db = open("/db")?
+            defer close(move db)
+            let _ = commit(mut db,sample(0))?
+            checkpoint(mut db)?
+            let _ = commit(mut db,sample(1))?
+            std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 6000000 })
+            let done: Option<()> = try maintain_pages(mut db,true)
+            assert done is .None
+        }
+        std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        std.sim.Env.disk_crash()
+        let db = open_fast("/db")?
+        defer close(move db)
+        assert restored_position(db)==3 && revision(mut db,"a")?==4
+        assert commit(mut db,sample(1))?.last==6
+    }
+}
+
+test "stone interrupted overflow and torn predecessor recover through validated chains" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/db")?
+        let path = "/db/bloodstone.pages"
+        let saved_link: u64 = 0
+        {
+            let db = open("/db")?
+            defer close(move db)
+            let _ = commit(mut db,Request { key: "cold", expected: [Expect { id: "id19", revision: 0 }],
+                events: [Event { id: "id19", kind: "set", payload: [] }] })?
+            for group in 0..10 {
+                let requests: Vec<Request> = []
+                for n in group*32..group*32+32 {
+                    requests.push(Request { key: "hot/$n", expected: [Expect { id: "id700", revision: n }],
+                        events: [Event { id: "id700", kind: "set", payload: [] }] })
+                }
+                let results = commit_group(mut db,requests)?
+                for r in results { assert r is .Accepted(_) }
+                if group==1 { build_lookup(mut db)?; saved_link = history(mut db,"id19")?.link }
+            }
+            let old = db.directory.clone()
+            maintain_pages(mut db,true)?
+            let h = history(mut db,"id19")?
+            assert candidate(db,h.id,h.link)?==1
+            db.directory = old
+            // Lose the new root and cut the final uncommitted block.
+            let fd = std.sys.Fs.open(path,.ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd,8388608+4096+9)?
+        }
+        let db = open_fast("/db")?
+        defer close(move db)
+        assert candidate(db,"id19",saved_link)?==1
+        assert restored_position(db)==65 && lookup_indexed(db,"id700")
+        assert load_all(mut db,"id19",1)?[0].position==1
+        assert load_all(mut db,"id700",320)?.len()==320
+        maintain_pages(mut db,true)?
+        let h = history(mut db,"id19")?
+        assert candidate(db,h.id,h.link)?==1
+        let fd = std.sys.Fs.open(path,.ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        assert std.sys.Fs.write_at(fd,8388608,b"BAD")?==3
+        assert candidate(db,h.id,h.link)?==h.link
+        assert load_all(mut db,"id19",1)?[0].position==1
+        let rows = load_all(mut db,"id700",320)?
+        for i in 0..320 { assert rows[i].position==i+2 && rows[i].revision==i+1 }
+    }
+}
+
+// Hold a real mailbox without a receiver so the test controls exactly
+// when a fault becomes visible, independent of OS thread scheduling.
+priv fn controlled_worker(mut db: Store, inbox: std.sync.Channel<bool>) -> std.sync.Shared<std.sync.Mutex<Mailbox>>
+    needs { std.sys.Threads } fails { std.sys.IoError } {
+    let thread = match move std.sys.Thread.spawn(true,{ move flag => let _ = flag }) {
+        .Ok(t) => move t
+        .Err(e) => fail e.error
+    }
+    let state = std.sync.Shared.new_mutex(Mailbox { pending: .None, ready: .None, saved: start(),
+        completed: 0, stopped: false, fault: .None, failed: false, deferred: .None })
+    install(mut db,Worker { thread, state: state.share(), wake: inbox.sink(), sent: start(),
+        submitted: 0, replaced: 0, max_lag: 0 })
+    automatic_checkpoints(mut db,1,0)
+    move state
+}
+
+test "stone publication fault during group sync suppresses replies and detaches on finish" {
+    provide { std.sys.MemFs, std.sys.Threads.Live } {
+        std.sys.Fs.create_dir("/db")?
+        let db = open("/db")?
+        defer close(move db)
+        let ch = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move ch)
+        let state = controlled_worker(mut db,ch)?
+        defer std.sync.Shared.release_mutex(move state)
+        let _ = commit(mut db,sample(0))?
+        let _ = commit(mut db,sample(1))?
+        let p = progress(mut db)?
+        assert p.durable==6 && p.submitted==2 && p.replaced==1 && p.saved==0 && ch.len()==1
+        let q = queue()
+        let replies = std.sync.Channel.new<Outcome>(1)
+        defer std.sync.Channel.release(move replies)
+        enqueue(q,replies,2)
+        q.inbox.close()
+        let result: Option<Stats> = try serve(mut db,move q,1) { =>
+            std.sync.Shared.with_mutex(state) { mut box =>
+                box.failed = true
+                box.fault = .Some(std.sys.IoError { kind: .Other { code: std.os.EIO }, path: "worker" })
+            }
+        }
+        assert result is .None && db.poisoned && replies.len()==0 && replies.is_closed()
+        let failed = false
+        let _ = finish_maintenance(mut db) catch {
+            std.sys.IoError { kind: .Other { code }, path } => { failed = code==std.os.EIO && path=="worker"; p }
+            _ => ?
+        }
+        assert failed && db.worker is .None
+    }
+}
+
+test "stone failed journal sync never reports provisional positions" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, std.sys.Threads.Live } {
+        std.sim.Env.seed(193)
+        std.sys.Fs.create_dir("/db")?
+        let db = open("/db")?
+        defer close(move db)
+        let ch = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move ch)
+        let state = controlled_worker(mut db,ch)?
+        defer std.sync.Shared.release_mutex(move state)
+        std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 4, space: 0 })
+        assert rejected(mut db,sample(0)) && db.poisoned && db.end.last==3 && ch.len()==0
+        let p: Option<Progress> = try progress(mut db)
+        assert p is .None
+        let result: Option<Progress> = try finish_maintenance(mut db)
+        assert result is .None && db.worker is .None
+    }
+}
+
+test "stone interleaved overflow cursors move backwards and isolate other buckets" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/db")?
+        let db = open("/db")?
+        defer close(move db)
+        let a = bucket("id19").to_u64()
+        let b = bucket("guard").to_u64()
+        assert a!=b
+        for group in 0..20 {
+            let qs: Vec<Request> = []
+            for n in group*32..group*32+32 {
+                let id = if n%2==0 { "id19" } else { "id700" }
+                qs.push(Request { key: "key/$n", expected: [Expect { id: id.clone(), revision: n/2 },
+                    Expect { id: "guard", revision: 0 }], events: [Event { id, kind: "set", payload: [] }] })
+            }
+            for answer in commit_group(mut db,qs)? { assert answer is .Accepted(_) }
+            if group==2 { build_lookup(mut db)? }
+        }
+        let prior = db.directory.clone()
+        maintain_pages(mut db,true)?
+        let expected = db.directory.pages.clone()
+        assert (expected[a]>>32)>1024 && (expected[b]>>32)>1024 && expected[a]!=expected[b]
+        // Lose the two interleaved roots. Reuse exactly the same blocks.
+        db.directory = prior
+        maintain_pages(mut db,true)?
+        assert db.directory.pages==expected
+        for id in ["id19","id700"] {
+            let h = history(mut db,id)?
+            let last: u64 = 4294967296
+            for i in 0..320 {
+                let page = load(mut db,mut h)?
+                assert page.len()==1 && page[0].revision==320-i
+                assert !h.fallback && h.resume!=0 && (h.resume>>32)<=last
+                last = h.resume>>32
+            }
+            assert last==8 && load(mut db,mut h)?.is_empty()
+        }
+        db.directory.pages[a] = 9u64<<32
+        assert !lookup_indexed(db,"id19") && load_all(mut db,"id19",320)?.len()==320
+        maintain_pages(mut db,true)?
+        assert db.directory.pages==expected
+    }
+}
