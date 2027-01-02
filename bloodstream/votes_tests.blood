@@ -138,3 +138,26 @@ test "valid checksums cannot promote an accept from before a higher promise" {
     let bad: Option<(Vote,u32)> = try read_votes(log.view_of())
     assert bad.is_none()
 }
+
+test "local repair preserves mixed group boundaries across checkpoint and restart" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let b = reboot(0,true)?
+        let one: Vec<Write> = [Write { subject: "x", payload: "1" }]
+        let three: Vec<Write> = [Write { subject: "y", payload: "2" },
+            Write { subject: "x", payload: "3" }, Write { subject: "z", payload: "4" }]
+        let two: Vec<Write> = [Write { subject: "z", payload: "5" }, Write { subject: "y", payload: "6" }]
+        let groups: Vec<Vec<Write>> = [one,three,two]
+        for i in 0..groups.len() {
+            let req = Request { v: 1, op: "learn", ballot: 5, group: peer_group(b.r),
+                start: i+1, batch: groups[i].clone() }
+            assert peer_request(mut b,req)?.status=="ok"
+            if i==1 { flush_suffix(mut b)? }
+        }
+        let restored = reboot(0,false)?
+        assert restored.records.len()==6 && slots(restored.r)==3
+        for i in 0..groups.len() {
+            let batch = repair_batch(restored.r,restored.records,i+1)
+            assert std.json.encode(batch)==std.json.encode(groups[i])
+        }
+    }
+}

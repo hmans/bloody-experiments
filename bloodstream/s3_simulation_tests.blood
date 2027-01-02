@@ -136,7 +136,7 @@ priv struct Ledger {
 }
 
 priv fn intact(b: Broker, log: Ledger) -> bool needs { std.sys.Fs, http.Client } {
-    if !b.r.history.is_empty() || !b.records.is_empty() { return false }
+    if !b.r.ends.is_empty() || !b.records.is_empty() { return false }
     if slots(b.r) != log.published.len() || sequence_head(b) != 2 * log.published.len() { return false }
     let previous: u64 = 0
     let acknowledged: u64 = 0

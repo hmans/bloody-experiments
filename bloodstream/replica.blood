@@ -21,7 +21,9 @@ priv struct Replica {
     vote: Vote = Vote {},
     members: Vec<std.sys.SocketAddr> = [],
     dir: Directory = Directory {},
-    history: Vec<Vec<Write>> = [],
+    // Exclusive offsets into Broker.records. Keep one local copy of each
+    // payload and reconstruct a batch only when a peer needs repair.
+    ends: Vec<u64> = [],
     leader: bool = false,
     deadline: u64 = 0,
     seen: u64 = 0,
@@ -61,7 +63,7 @@ priv fn index_batch(mut b: Broker, batch: Vec<Write>) {
         b.heads.insert(w.subject.clone(), sequence)
         b.records.push(Record { sequence, subject: w.subject.clone(), payload: w.payload.clone() })
     }
-    b.r.history.push(batch.clone())
+    b.r.ends.push(b.records.len())
     b.r.vote.accepted = 0
     b.r.vote.slot = 0
     b.r.vote.value.clear()
@@ -178,8 +180,14 @@ priv fn checkpoint(mut b: Broker) needs { std.sys.Fs } fails { std.sys.IoError }
     if b.r.vote.suffix.is_empty() { return }
     // Keep slow checkpoint syncs off the other two voters' critical path.
     if b.r.vote.suffix.len() >= 64 || slots(b.r) % 64 == (b.r.vote.id - 1) * 21 ||
-        b.r.suffix_bytes >= 4194304 {
-        flush_suffix(mut b)?
+        b.r.suffix_bytes >= 6291456 {
+        // Reclaim at an already staggered checkpoint when possible. This
+        // avoids forcing a second stream flush on a later accept.
+        if b.r.suffix_bytes >= 3145728 {
+            rotate_votes(mut b)?
+        } else {
+            flush_suffix(mut b)?
+        }
     }
 }
 
@@ -283,9 +291,18 @@ priv layer SocketPeers: Peers needs { std.sys.Net, std.sys.Clock } {
     }
 }
 
+priv fn repair_batch(r: Replica, records: Vec<Record>, slot: u64) -> Vec<Write> {
+    let first = if slot==1 { 0 } else { r.ends[slot-2] }
+    let batch: Vec<Write> = []
+    for i in first..r.ends[slot-1] {
+        batch.push(Write { subject: records[i].subject.clone(), payload: records[i].payload.clone() })
+    }
+    batch
+}
+
 // A missing peer costs at most one short RPC on loopback. Repair a
 // bounded prefix each round, always at complete batch boundaries.
-priv fn contact(mut r: Replica, index: u64, op: str, batch: Vec<Write>) -> Option<Response>
+priv fn contact(mut r: Replica, records: Vec<Record>, index: u64, op: str, batch: Vec<Write>) -> Option<Response>
     needs { Peers, std.sys.Clock, std.sys.Fs, http.Client } {
     if std.sys.Clock.now() < r.retry[index] { return .None }
     let addr = r.members[index]
@@ -306,7 +323,7 @@ priv fn contact(mut r: Replica, index: u64, op: str, batch: Vec<Write>) -> Optio
         while next < req.start && next - reply.slot < 32 {
             if r.vote.quorum && std.sys.Clock.now()>=until { return .None }
             let (_,checksum,value) = if r.vote.epoch.is_empty() {
-                (r.dir.count,r.dir.checksum,r.history[next-1].clone())
+                (r.dir.count,r.dir.checksum,repair_batch(r,records,next))
             } else {
                 let .Ok(group) = try load_group(r.dir,next) else { return .None }
                 group
@@ -331,7 +348,7 @@ priv struct Round { quorum: bool, value: Vec<Write> }
 
 // The local durable vote plus one peer forms a majority. A prepare
 // inherits the highest accepted ballot, even after an interrupted ack.
-priv fn round_trip(mut r: Replica, op: str, batch: Vec<Write>) -> Round
+priv fn round_trip(mut r: Replica, records: Vec<Record>, op: str, batch: Vec<Write>) -> Round
     needs { Peers, std.sys.Clock, std.sys.Fs, http.Client } {
     let best = r.vote.accepted
     let value = r.vote.value.clone()
@@ -339,7 +356,7 @@ priv fn round_trip(mut r: Replica, op: str, batch: Vec<Write>) -> Round
     let stale = false
     for i in 0..3 {
         if i + 1 == r.vote.id { continue }
-        let .Some(reply) = contact(mut r, i, op, batch) else { continue }
+        let .Some(reply) = contact(mut r, records, i, op, batch) else { continue }
         if reply.members!=peer_group(r) { continue }
         if reply.ballot > r.vote.promised || reply.slot > slots(r) + 1 { stale = true }
         if reply.status != "ok" || reply.ballot != r.vote.promised || reply.slot != slots(r) + 1 { continue }
@@ -384,7 +401,7 @@ priv fn tick(mut b: Broker) needs { Peers, std.sys.Net, std.sys.Clock, std.sys.F
     let now = std.sys.Clock.now()
     if now < b.r.deadline { return }
     if b.r.leader {
-        if !round_trip(mut b.r, "beat", []).quorum { step_down(mut b.r); return }
+        if !round_trip(mut b.r, b.records, "beat", []).quorum { step_down(mut b.r); return }
     } else {
         // A paused follower should not start a higher ballot just because
         // its own clock advanced while another majority stayed healthy.
@@ -404,12 +421,12 @@ priv fn tick(mut b: Broker) needs { Peers, std.sys.Net, std.sys.Clock, std.sys.F
         }
         b.r.vote.promised = (high / 3 + 1) * 3 + b.r.vote.id - 1
         persist(mut b)?
-        let result = round_trip(mut b.r, "prepare", [])
+        let result = round_trip(mut b.r, b.records, "prepare", [])
         if !result.quorum { step_down(mut b.r); return }
         if !result.value.is_empty() {
             if !propose(mut b, result.value)? { return }
             // First confirm the next prefix before opening the client gate.
-            if !round_trip(mut b.r, "beat", []).quorum { step_down(mut b.r); return }
+            if !round_trip(mut b.r, b.records, "beat", []).quorum { step_down(mut b.r); return }
         }
         b.r.leader = true
     }
@@ -470,7 +487,11 @@ priv fn parallel_vote(mut b: Broker, batch: Vec<Write>) -> bool
     let right = launch(mut b.r, j, body)
     defer release_call(move right)
     accept_value(mut b, batch)?
-    let until = std.sys.Clock.now() + 100000000
+    // A local follower may still be sealing the prior segment. Give an
+    // outstanding vote half the shortest election interval before forcing
+    // a new ballot. Missing sockets and completed rejections still exit early.
+    let wait = if b.r.vote.epoch.is_empty() { 300000000 } else { 100000000 }
+    let until = std.sys.Clock.now() + wait
     let a = Answer { bytes: std.bytes.Bytes.new() }
     let z = Answer { bytes: std.bytes.Bytes.new() }
     while std.sys.Clock.now() < until {
@@ -481,6 +502,6 @@ priv fn parallel_vote(mut b: Broker, batch: Vec<Write>) -> bool
     if !a.done { b.r.retry[i] = std.sys.Clock.now() + 500000000 }
     if !z.done { b.r.retry[j] = std.sys.Clock.now() + 500000000 }
     // A lagging quorum member needs a full repair before it can vote.
-    if a.behind || z.behind { return round_trip(mut b.r, "accept", batch).quorum }
+    if a.behind || z.behind { return round_trip(mut b.r, b.records, "accept", batch).quorum }
     false
 }
