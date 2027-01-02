@@ -1,0 +1,43 @@
+namespace bloodstream
+
+// Built in a private copy of the package to reach the real voter internals.
+pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.json.Bad, Corrupt } {
+    let args = std.os.args()
+    let root = args[1]
+    let vote = Vote { id: 1, group: "1111,2222,3333", promised: 3 }
+    if args[0] == "init" {
+        replace_vote(root,vote)?
+        return
+    }
+    let begin: u64 = 0
+    let times: Vec<u64> = []
+    if args[0] == "append" {
+        let batches = std.json.decode_bytes<Vec<Vec<Write>>>(std.sys.Fs.read("$root/input")?)?
+        let b = Broker { stream: voter_stream(root), r: Replica { vote }, heads: Map.new(), records: [] }
+        begin = std.sys.Clock.now()
+        for i in 0..batches.len() {
+            let start = std.sys.Clock.now()
+            b.r.dir.slots = i
+            b.r.vote.value = batches[i].clone()
+            b.r.vote.tip += 1
+            persist_once(mut b,true)?
+            times.push(std.sys.Clock.now()-start)
+        }
+    } else {
+        let runs = std.json.decode<u64>(args[2])?
+        begin = std.sys.Clock.now()
+        for i in 0..runs {
+            let start = std.sys.Clock.now()
+            let data = std.sys.Fs.read_regular_bounded_nofollow("$root/r3.json",8388608)?
+            let (state,tip) = read_votes(data.view_of())?
+            times.push(std.sys.Clock.now()-start)
+            if args[0] == "verify" {
+                std.sys.Stdio.write_out("${std.json.encode(state)}\n$tip\n")?
+                return
+            }
+        }
+    }
+    let elapsed = std.sys.Clock.now()-begin
+    std.sys.Stdio.write_out("$elapsed\n${std.json.encode(times)}\n")?
+}
