@@ -136,7 +136,7 @@ priv struct Ledger {
 }
 
 priv fn intact(b: Broker, log: Ledger) -> bool needs { std.sys.Fs, http.Client } {
-    if !b.r.history.is_empty() || !b.records.is_empty() { return false }
+    if !b.r.ends.is_empty() || !b.records.is_empty() { return false }
     if slots(b.r) != log.published.len() || sequence_head(b) != 2 * log.published.len() { return false }
     let previous: u64 = 0
     let acknowledged: u64 = 0
@@ -623,5 +623,68 @@ test "Quorum recovers a lagging tail and fences a delayed catalog swap" {
         assert archive_slot(job)?.fenced
         let (head,_) = catalog(url,group,2000,true)?
         assert head.last==1 && head.epoch!=job.epoch
+    }
+}
+
+test "S3 journal survives disk loss of volatile extents and subsequent rotation" {
+    for quorum in [true,false] {
+        provide { MemoryS3, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, MemoryPeers } {
+            std.sim.Env.seed(73)
+            std.sys.Fs.create_dir("/cluster")?
+            provision_s3("/cluster","1111,1112,1113","http://sim",false,if quorum { .Quorum } else { .Object })?
+            let s = Schedule {}
+            open_voters(mut s,quorum)?
+            std.sim.Env.advance_ns(1000000000)
+            assert turn(mut s,0,1)?
+            assert turn(mut s,0,2)?
+            assert turn(mut s,0,3)?
+            s.nodes.clear()
+            std.sim.Env.disk_crash()
+            open_voters(mut s,quorum)?
+            if quorum {
+                assert slots(s.nodes[0].r)==2 && s.nodes[0].r.vote.slot==3
+                assert s.nodes[0].r.dir.archived==0
+            }
+            // Restart again using only the rotated snapshot and its anchor.
+            s.nodes.clear()
+            std.sim.Env.disk_crash()
+            open_voters(mut s,quorum)?
+            s.cut = 1111
+            std.sim.Env.advance_ns(1000000000)
+            assert turn(mut s,1,4)?
+            assert intact(s.nodes[1],Ledger { ack: [1,2,3,4], published: [1,2,3,4] })
+        }
+    }
+}
+
+test "quorum byte rotation syncs unpublished ring before dropping journal groups" {
+    provide { MemoryS3, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(28)
+        std.sys.Fs.create_dir("/cluster")?
+        provision_s3("/cluster","1111,1112,1113","http://sim",false,.Quorum)?
+        let s = Schedule {}
+        open_voters(mut s,true)?
+        let payload = "x"
+        for _ in 0..16 { payload = "$payload$payload" }
+        let batch: Vec<Write> = [Write { subject: "x", payload: "" }]
+        for _ in 0..8 { batch.push(Write { subject: "x", payload: payload.clone() }) }
+        let group = peer_group(s.nodes[0].r)
+        // Sixteen 512 KiB groups plus framing cross the 8 MiB limit.
+        for slot in 1..=16 {
+            batch[0].payload = "$slot"
+            let req = Request { v: 1, op: "accept", ballot: 5, group: group.clone(), start: slot, batch: batch.clone() }
+            assert peer_request(mut s.nodes[0],req)?.status=="ok"
+        }
+        assert s.nodes[0].r.transitions==0
+        s.nodes.clear()
+        std.sim.Env.disk_crash()
+        open_voters(mut s,true)?
+        let b = s.nodes[0]
+        assert b.r.dir.archived==0 && slots(b.r)==15
+        assert b.r.vote.slot==16 && b.r.vote.value[0].payload=="16"
+        for slot in 1..=15 {
+            let (_,_,items) = load_group(b.r.dir,slot)?
+            assert items[0].payload=="$slot" && items[1].payload==payload
+        }
     }
 }

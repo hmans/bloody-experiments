@@ -7,11 +7,11 @@ compare-and-append, subject revisions and replay order apply to both.
 | S3 policy | Successful commit | All voter disks lost |
 |---|---|---|
 | Object (default) | Also verified the object and published the catalog | Recover every ACK |
-| Quorum (opt-in) | Also synced the leader's chosen group locally | Recover only the catalog prefix. Acknowledged events after it can disappear |
+| Quorum (opt-in) | Two stable accepts, asynchronous publication | Recover only the catalog prefix. Acknowledged events after it can disappear |
 
-See [object setup](S3.md) for storage requirements and recovery. No change
-to R1 or local-only R3. Use a fresh, exclusive prefix for quorum. There
-is no in-place conversion or packing of quorum history. Use the same build
+See [object setup](S3.md) for storage requirements and recovery. See
+[local R3](R3.md) for the shared journal. Use a fresh, exclusive prefix
+for quorum. Quorum has no in-place conversion or packing. Use the same build
 and compression format on all three voters. Quorum uses catalog version 4,
 a persistent vote flag and a distinct peer group per epoch and policy.
 The wrong startup, packing or restore mode fails.
@@ -65,10 +65,17 @@ bucket rollback. Use disposable data only.
 * Each voter has a 64 MiB ring of 64 fixed extents in `chosen`. Each holds
   one complete compressed group with its sequence and preceding checksum.
   The normal group limit is 256 KiB with a single request up to 900,000
-  encoded batch bytes. The last accepted value remains recoverable from
-  the vote journal (up to 4 MiB) until a later vote references the synced
-  ring tip. A crash can leave an unused extent. Only the durable tip and
-  the verified catalog determine the prefix. Prepare resolves open accepts.
+  encoded batch bytes. The [voter journal](R3.md#stable-votes-and-checkpoints)
+  stores each normal accept once. A later transition certifies the prior
+  chosen group. Prepare resolves the final open accept. The ring provides
+  compressed copies for replay and upload without another sync per group.
+* Before replacing the journal, sync the ring if it holds any unpublished
+  part of the new snapshot. A crash before replacement leaves the old
+  journal. A crash after replacement leaves a durable ring or catalog
+  covering its anchor. On restart, verify the catalog and any ring links
+  up to the snapshot checksum. Check overlapping journal groups against
+  the catalog, rebuild later certified extents and verify the resulting tip.
+  Only then rotate. Unreferenced extents cannot certify a group.
 * One worker reads one chosen group at a time. It checks the epoch and
   chain, conditionally creates the object, verifies its bytes and advances
   the head by ETag. On an uncertain result it reads the catalog again.
@@ -91,7 +98,7 @@ bucket rollback. Use disposable data only.
   subject** on each disk. Exact lookup walks a hash chain. Wildcards may
   scan every subject. Startup cost grows with history. Quorum currently
   creates one loose object per group. No claim of unlimited local capacity.
-* Stable vote writes, ring syncs and random index I/O remain on the voter
+* Stable vote writes, rotation syncs and random index I/O remain on the voter
   path. Slow volumes can exceed the 100 ms peer deadline or trigger
   elections. A network filesystem must honor locking, positional writes,
   atomic replacement and stable sync. Three directories on one shared
@@ -101,8 +108,9 @@ bucket rollback. Use disposable data only.
 ## Reproduce
 
 After [setup](S3-LINK.md), build the server in release mode. Run each
-command separately from the repository root. CI only adds a simulated
-lost reply, foreign voter and delayed catalog race.
+command separately from the repository root. CI runs the simulated
+failures. The release trials below used the previous journal. See
+[voter log trials](VOTER-LOG.md) for current results.
 
 ```sh
 .context/.blood/bin/blood build bloodstreamcli.server.main --release -o bin/bloodstream-server
@@ -175,12 +183,12 @@ published events/s. This is a finite-run estimate, not a steady-state
 guarantee. The 313–361 ms p99 exceeded the object runs. Reducing
 client backoff or adding buffer space cannot fix a sustained deficit.
 With the simulator off, quorum was slower in both bursts and results
-for longer runs were mixed. Every voter compresses and syncs the chosen
-group in addition to the vote. That extra work can exceed the HTTP cost.
+for longer runs were mixed. In this earlier build, every voter compressed
+and synced the chosen group in addition to the vote.
 
-### Sensitivity to stable write latency
+### Historical sensitivity to stable write latency (R3V2)
 
-For a separate release build in a scratch copy, add
+To reproduce the older experiment, use a scratch copy of `8d60b69`. Add
 `std.sys.Clock.sleep(.{ ns: 5000000 })` immediately after `persist` in
 `accept_value` and after `sync` in `save_chosen`. Add `std.sys.Clock` to
 the needs of those functions and `promote`. Repeat the 32-write command

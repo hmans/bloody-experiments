@@ -1,8 +1,7 @@
 namespace bloodstream
 
-// One complete group per fixed extent. A later vote may drop its accepted value
-// only after this extent is stable. A crash before that vote leaves an
-// unreferenced extent and the old accepted value for prepare to resolve.
+// The journal protects new groups until rotation syncs these extents.
+// Before that sync the archive and replay paths can already read them.
 priv fn ring_size() -> u64 { 64 }
 
 priv fn ring_offset(slot: u64) -> u64 { (slot%ring_size())*1048576 }
@@ -31,16 +30,15 @@ priv fn save_chosen(d: Directory, slot: u64, batch: Vec<Write>) -> u32
     out.push_u64_le(data.len())
     out.push_bytes(data)
     if std.sys.Fs.write_at(fd,ring_offset(slot),out.view_of())?!=out.len() { fail wire_error() }
-    std.sys.Fs.sync(fd,.Stable)?
     std.hash.crc32c(data)
 }
 
 // Rebuild the archive first. It can cover a local accept or even pass
 // this voter. Otherwise verify every link up to the durable vote's tip.
-priv fn recover_ring(mut b: Broker, vote: Vote)
+priv fn recover_ring(mut b: Broker, vote: Vote, tip: u32)
     needs { std.sys.Fs } fails { std.sys.IoError, Corrupt, std.json.Bad } {
     let last = b.r.dir.slots
-    if !vote.suffix.is_empty() || vote.base>last+ring_size() { fail Corrupt {} }
+    if vote.base+vote.suffix.len()>last+ring_size() { fail Corrupt {} }
     b.r.dir.ring = b.stream.root.clone()
     b.r.dir.archived = last
     while b.r.dir.slots<vote.base {
@@ -54,6 +52,16 @@ priv fn recover_ring(mut b: Broker, vote: Vote)
         index_chosen(mut b,batch,check,SlotLocation {})?
     }
     if entry(b.r.dir,vote.base)?.checksum!=vote.tip { fail Corrupt {} }
+    // cold_history has checked any overlap with the published prefix.
+    for record in vote.suffix {
+        if record.sequence<=last { continue }
+        if record.sequence!=slots(b.r)+1 || record.payload.len()>900000 { fail Corrupt {} }
+        let batch = std.json.decode<Vec<Write>>(record.payload)?
+        if batch.is_empty() { fail Corrupt {} }
+        let check = save_chosen(b.r.dir,record.sequence,batch)?
+        index_chosen(mut b,batch,check,SlotLocation {})?
+    }
+    if entry(b.r.dir,vote.base+vote.suffix.len())?.checksum!=tip { fail Corrupt {} }
 }
 
 priv struct Upload {

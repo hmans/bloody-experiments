@@ -141,9 +141,9 @@ priv fn remember(mut chosen: Vec<str>, slot: u64, batch: Vec<Write>) {
 
 priv fn inspect_nodes(s: Schedule, mut chosen: Vec<str>) {
     for b in s.nodes {
-        assert b.records.len() == 2 * b.r.history.len()
-        for k in 0..b.r.history.len() {
-            let group = b.r.history[k]
+        assert b.records.len() == 2 * b.r.ends.len()
+        for k in 0..b.r.ends.len() {
+            let group = repair_batch(b.r,b.records,k+1)
             remember(mut chosen, k, group)
             for j in 0..2 {
                 let item = b.records[2 * k + j]
@@ -153,7 +153,7 @@ priv fn inspect_nodes(s: Schedule, mut chosen: Vec<str>) {
         let v = b.r.vote
         assert v.accepted <= v.promised
         if v.accepted == 0 { continue }
-        assert v.slot == b.r.history.len() + 1
+        assert v.slot == b.r.ends.len() + 1
         for other in s.nodes {
             let w = other.r.vote
             if w.id != v.id && w.accepted == v.accepted && w.slot == v.slot {
@@ -175,7 +175,7 @@ priv fn power_loss(mut s: Schedule) needs { std.sim.Disk, std.sim.TapeCtrl, std.
 // A lagging prefix is legal during faults. After repair every participating
 // voter must contain the entire independently remembered sequence.
 priv fn complete_prefix(b: Broker, chosen: Vec<str>) -> bool {
-    if b.r.history.len() != chosen.len() || b.records.len() != 2 * chosen.len() { return false }
+    if b.r.ends.len() != chosen.len() || b.records.len() != 2 * chosen.len() { return false }
     for i in 0..chosen.len() {
         if b.records[2 * i].payload != "${chosen[i]}.0" || b.records[2 * i + 1].payload != "${chosen[i]}.1" {
             return false
@@ -200,7 +200,7 @@ priv fn settle(mut s: Schedule, mut chosen: Vec<str>, marker: u64, seed: u64 = 0
             if turn(mut s, i, if wrote { 0 } else { marker })? {
                 decision = std.sys.Clock.now() - start
                 wrote = true
-                assert s.nodes[i].r.history.len() > before
+                assert s.nodes[i].r.ends.len() > before
             }
             inspect_nodes(s, mut chosen)
         }
@@ -305,8 +305,8 @@ test "R3 healthy pair recovers while an advanced follower answers only status" {
         // Only the former leader learned the group. The pair must recover
         // it from stable accepts without waiting for that follower to run.
         step_down(mut s.nodes[2].r)
-        assert s.nodes[2].r.history.len() == 1
-        assert s.nodes[0].r.history.is_empty() && s.nodes[1].r.history.is_empty()
+        assert s.nodes[2].r.ends.len() == 1
+        assert s.nodes[0].r.ends.is_empty() && s.nodes[1].r.ends.is_empty()
         s.cut = 1113
         s.status_only = true
         settle(mut s, mut chosen, 2)?
@@ -366,7 +366,7 @@ test "R3 interrupted promise preserves the last stable accept" {
         // Positive control. Remove a whole acknowledged group, including
         // both records, only from this disposable in-memory replica.
         assert complete_prefix(s.nodes[1], chosen)
-        let _ = s.nodes[1].r.history.pop()?
+        let _ = s.nodes[1].r.ends.pop()?
         let _ = s.nodes[1].records.pop()?
         let _ = s.nodes[1].records.pop()?
         assert !complete_prefix(s.nodes[1], chosen)
