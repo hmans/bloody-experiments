@@ -1,0 +1,188 @@
+namespace bloodstone
+
+priv fn sample(n: u64) -> Request {
+    Request { key: "key/$n", expected: [
+        Expect { id: "a", revision: n*2 }, Expect { id: "b", revision: n },
+        Expect { id: "guard", revision: 0 }
+    ], events: [
+        Event { id: "a", kind: "x", payload: [0,255] },
+        Event { id: "b", kind: "y", payload: [] },
+        Event { id: "a", kind: "z", payload: b"ok" }
+    ] }
+}
+
+priv fn rejected(mut db: Store, q: Request) -> bool needs { std.sys.Fs } {
+    let result: Option<Receipt> = try commit(mut db,q)
+    result is .None
+}
+
+priv fn can_open() -> bool needs { std.sys.Fs } {
+    let result: Option<Store> = try open("/db")
+    let .Some(db) = move result else { return false }
+    close(move db)
+    true
+}
+
+test "stone preconditions, duplicate, order, bounded reconstruction and restart" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/db")?
+        let cursor = start()
+        {
+            let db = open("/db")?
+            defer close(move db)
+            assert !can_open()
+            assert revision(mut db,"a")?==0
+            let first = commit(mut db,sample(0))?
+            assert first.first==1 && first.last==3
+            let before = std.sys.Fs.read("/db/bloodstone.log")?
+            let q = sample(1)
+            q.expected[2].revision = 1
+            assert rejected(mut db,q)
+            q = sample(1)
+            q.expected[1].revision = 0
+            assert rejected(mut db,q)
+            q = sample(1)
+            q.expected[1].id = "a"
+            assert rejected(mut db,q)
+            q = sample(0)
+            q.events[1].payload = b"changed"
+            assert rejected(mut db,q)
+            assert before==std.sys.Fs.read("/db/bloodstone.log")?
+            assert revision(mut db,"a")?==2 && revision(mut db,"b")?==1
+            let .Some(batch) = replay(mut db,start())? else { assert false; return }
+            assert batch.records.len()==3 && batch.records[2].revision==2
+            cursor = batch.next
+            assert replay(mut db,batch.next)? is .None
+            assert commit(mut db,sample(1))?.last==6
+            assert commit(mut db,sample(0))?.last==3
+        }
+        let after = open("/db")?
+        defer close(move after)
+        assert commit(mut after,sample(0))?.first==1
+        assert revision(mut after,"guard")?==0 && revision(mut after,"b")?==2
+        let limited: Option<Vec<Record>> = try load_all(mut after,"a",3)
+        assert limited is .None
+        assert load_all(mut after,"guard",0)?.is_empty()
+        let rows = load_all(mut after,"a",4)?
+        assert rows.len()==4 && rows[0].position==1 && rows[1].position==3
+        assert rows[2].position==4 && rows[3].position==6
+        for i in 0..4 { assert rows[i].revision==i+1 }
+        let h = history(mut after,"a")?
+        assert load(mut after,mut h)?[0].position==4
+        assert load(mut after,mut h)?[0].position==1
+        assert load(mut after,mut h)?.is_empty()
+        let .Some(next) = replay(mut after,cursor)? else { assert false; return }
+        assert next.records[0].event.payload==[0u8,255u8] && replay(mut after,next.next)? is .None
+    }
+}
+
+test "stone tears and corruption" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/db")?
+        let cut: u64 = 0
+        {
+            let db = open("/db")?
+            defer close(move db)
+            let _ = commit(mut db,sample(0))?
+            cut = db.end.offset
+            let _ = commit(mut db,sample(1))?
+        }
+        let path = "/db/bloodstone.log"
+        let bytes = std.sys.Fs.read(path)?
+        for i in cut..bytes.len() {
+            std.sys.Fs.write(path,bytes[0..i].to_vec())?
+            let after = open("/db")?
+            defer close(move after)
+            assert revision(mut after,"a")?==2 && revision(mut after,"b")?==1
+            assert std.sys.Fs.size(after.fd)?==cut
+        }
+        bytes[cut+28] ^= 1
+        std.sys.Fs.write(path,bytes[0..cut+29].to_vec())?
+        assert !can_open()
+        bytes[cut+28] ^= 1
+        for i in 0..bytes.len() {
+            bytes[i] ^= 1
+            std.sys.Fs.write(path,bytes)?
+            assert !can_open()
+            assert std.sys.Fs.read(path)?==bytes
+            bytes[i] ^= 1
+        }
+    }
+}
+
+test "stone failed sync and crash are atomic" {
+    for i in 0..3 {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+            std.sim.Env.seed(193)
+            let path = "/test$i"
+            std.sys.Fs.create_dir(path)?
+            {
+                let db = open(path)?
+                defer close(move db)
+                let _ = commit(mut db,sample(0))?
+                // Open syncs the file and directory. The first commit writes and syncs.
+                // Operations 5 and 6 are the next write and its stable sync.
+                std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: if i==2 { 5 } else { 6 }, space: 0,
+                    drop_dirty_on_sync_eio: i==1 })
+                assert rejected(mut db,sample(1))
+                let blocked: Option<u64> = try revision(mut db,"a")
+                assert db.poisoned && blocked is .None
+                assert rejected(mut db,sample(1))
+            }
+            std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            if i!=0 { std.sim.Env.disk_crash() }
+            {
+                let after = open(path)?
+                defer close(move after)
+                assert revision(mut after,"a")?==if i==0 { 4 } else { 2 }
+                assert revision(mut after,"b")?==if i==0 { 2 } else { 1 }
+                assert commit(mut after,sample(1))?.last==6
+            }
+            std.sim.Env.disk_crash()
+            {
+                let final = open(path)?
+                defer close(move final)
+                assert revision(mut final,"a")?==4 && revision(mut final,"b")?==2
+            }
+        }
+    }
+}
+
+test "stone collision chains compare full identifiers and keys after restart" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/db")?
+        assert bucket("id19")==bucket("id700")
+        let one = Request { key: "id19", expected: [Expect { id: "id19", revision: 0 }],
+            events: [Event { id: "id19", kind: "x", payload: [] }] }
+        let two = Request { key: "id700", expected: [Expect { id: "id700", revision: 0 }],
+            events: [Event { id: "id700", kind: "x", payload: [] }] }
+        {
+            let db = open("/db")?
+            defer close(move db)
+            assert commit(mut db,one)?.last==1
+            assert commit(mut db,two)?.last==2
+        }
+        let db = open("/db")?
+        defer close(move db)
+        assert commit(mut db,one)?.last==1
+        assert commit(mut db,two)?.last==2
+        assert revision(mut db,"id19")?==1 && revision(mut db,"id700")?==1
+        assert load_all(mut db,"id19",1)?[0].position==1
+    }
+}
+
+test "stone rejects inconsistent tail prefixes and stops after live corruption" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/db")?
+        std.sys.Fs.write("/db/bloodstone.log",b"BST1x")?
+        assert !can_open()
+        std.sys.Fs.write("/db/bloodstone.log",[])?
+        let db = open("/db")?
+        defer close(move db)
+        assert commit(mut db,sample(0))?.last==3
+        assert std.sys.Fs.write_at(db.fd,0,b"BROK")?==4
+        let result: Option<u64> = try revision(mut db,"b")
+        assert result is .None && db.poisoned
+        assert rejected(mut db,sample(1))
+    }
+}

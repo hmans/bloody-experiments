@@ -1,0 +1,36 @@
+namespace bloodstreamcli.stone
+
+pub fn main() fails { std.sys.IoError, bloodstone.Error, bloodstone.Conflict } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len()!=1 && !(args.len()==2 && args[1]=="inspect") {
+            std.sys.Stdio.write_out("Usage: stone DIRECTORY [inspect]\n")?
+            return
+        }
+        let db = bloodstone.open(args[0])?
+        defer bloodstone.close(move db)
+        if args.len()==2 {
+            let room = bloodstone.revision(mut db,"room/lobby")?
+            let user = bloodstone.revision(mut db,"user/ada")?
+            std.sys.Stdio.write_out("$room $user\n")?
+            return
+        }
+        let created = bloodstone.commit(mut db,bloodstone.Request {
+            key: "create-lobby",
+            expected: [bloodstone.Expect { id: "room/lobby", revision: 0 }],
+            events: [bloodstone.Event { id: "room/lobby", kind: "Created", payload: b"Lobby" }]
+        })?
+        std.sys.Stdio.write_out("Created at ${created.first}\n")?
+        let joined = bloodstone.commit(mut db,bloodstone.Request {
+            key: "join-ada",
+            expected: [bloodstone.Expect { id: "room/lobby", revision: 1 },
+                       bloodstone.Expect { id: "user/ada", revision: 0 }],
+            events: [bloodstone.Event { id: "room/lobby", kind: "MemberJoined", payload: b"ada" },
+                     bloodstone.Event { id: "user/ada", kind: "JoinedRoom", payload: b"lobby" }]
+        })?
+        std.sys.Stdio.write_out("Joined at ${joined.first}–${joined.last}\n")?
+        for r in bloodstone.load_all(mut db,"room/lobby",100)? {
+            std.sys.Stdio.write_out("Room revision ${r.revision}: ${r.event.kind}\n")?
+        }
+    }
+}

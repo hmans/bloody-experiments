@@ -1,0 +1,139 @@
+namespace bloodstone
+
+priv fn valid(q: Request) -> bool {
+    if q.key.is_empty() || q.key.len()>256 || q.expected.len()>256 ||
+        q.events.is_empty() || q.events.len()>256 { return false }
+    let size = 20+q.key.len()
+    let seen: Map<str,bool> = Map.new()
+    for e in q.expected {
+        if e.id.is_empty() || e.id.len()>256 || seen.contains(e.id) || e.revision>std.sys.MAX_FILE_LEN { return false }
+        seen.insert(e.id.clone(),true)
+        size += 20+e.id.len()
+    }
+    for e in q.events {
+        if !seen.contains(e.id) || e.kind.is_empty() || e.kind.len()>256 || e.payload.len()>1048576 { return false }
+        size += 12+e.id.len()+e.kind.len()+e.payload.len()
+    }
+    size<=1048576
+}
+
+priv fn put(mut b: std.bytes.Bytes, value: str) {
+    b.push_u32_le(value.len().to_u32())
+    b.push_str(value)
+}
+
+priv fn encode(f: Frame, offset: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(f.prior)
+    put(mut b,f.request.key)
+    b.push_u32_le(f.links.len().to_u32())
+    for i in 0..f.links.len() {
+        let e = f.request.expected[i]
+        put(mut b,e.id)
+        b.push_u64_le(e.revision)
+        b.push_u64_le(f.links[i])
+    }
+    b.push_u32_le(f.request.events.len().to_u32())
+    for e in f.request.events {
+        put(mut b,e.id)
+        put(mut b,e.kind)
+        b.push_u32_le(e.payload.len().to_u32())
+        b.push_bytes(e.payload)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("BST1")
+    out.push_u64_le(offset)
+    out.push_u64_le(f.first)
+    out.push_u32_le(b.len().to_u32())
+    out.push_u32_le(std.hash.crc32c(b.view_of()))
+    let check = std.hash.crc32c(out.view_of())
+    out.push_u32_le(check)
+    out.push_bytes(b.view_of())
+    out
+}
+
+priv fn number(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let .Some(n) = r.u32_le() else { fail Error.Corrupt }
+    n.to_u64()
+}
+
+priv fn word(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let .Some(n) = r.u64_le() else { fail Error.Corrupt }
+    n
+}
+
+priv fn string(mut r: std.bytes.Reader) -> str fails { Error } {
+    let n = number(mut r)?
+    let .Some(bytes) = r.take(n) else { fail Error.Corrupt }
+    std.text.from_utf8_slice(bytes) catch { _ => fail Error.Corrupt }
+}
+
+priv fn decode(raw: [u8], offset: u64, first: u64) -> Frame fails { Error } {
+    let r = std.bytes.Reader.new(raw)
+    let prior = word(mut r)?
+    let key = string(mut r)?
+    let count = number(mut r)?
+    if prior>offset || count>256 { fail Error.Corrupt }
+    let expected: Vec<Expect> = []
+    let links: Vec<u64> = []
+    for i in 0..count {
+        let id = string(mut r)?
+        let revision = word(mut r)?
+        let link = word(mut r)?
+        if link>offset { fail Error.Corrupt }
+        expected.push(Expect { id, revision })
+        links.push(link)
+    }
+    let n = number(mut r)?
+    if n>256 { fail Error.Corrupt }
+    let events: Vec<Event> = []
+    for i in 0..n {
+        let id = string(mut r)?
+        let kind = string(mut r)?
+        let size = number(mut r)?
+        let .Some(payload) = r.take(size) else { fail Error.Corrupt }
+        events.push(Event { id, kind, payload: payload.to_vec() })
+    }
+    let request = Request { key, expected, events }
+    if !r.is_empty() || !valid(request) { fail Error.Corrupt }
+    Frame { request, links, prior, first, end: offset+32+raw.len() }
+}
+
+// Shortest request has a one-byte key, ID and type, and an empty payload.
+priv fn plausible(size: u64) -> bool { size>=56 && size<=1048576 }
+
+// Only short tails are repairable. Never trust a length before its CRC.
+priv fn read_frame(fd: std.os.Fd, offset: u64, end: u64, expected_first: u64 = 0) -> Option<Frame>
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if offset>end { fail Error.Corrupt }
+    if end-offset<32 {
+        let tail = std.sys.Fs.read_exact_at(fd,offset,end-offset)?
+        let prefix = std.bytes.Bytes.new()
+        prefix.push_str("BST1")
+        prefix.push_u64_le(offset)
+        prefix.push_u64_le(expected_first)
+        for i in 0..tail.len() {
+            if i<prefix.len() && tail[i]!=prefix.view_of()[i] { fail Error.Corrupt }
+        }
+        if tail.len()>=24 && !plausible(std.bytes.load_u32_le(tail,20).to_u64()) { fail Error.Corrupt }
+        if tail.len()>28 {
+            let check = std.bytes.Bytes.new()
+            check.push_u32_le(std.hash.crc32c(tail[0..28]))
+            for i in 28..tail.len() {
+                if tail[i]!=check.view_of()[i-28] { fail Error.Corrupt }
+            }
+        }
+        return .None
+    }
+    let h = std.sys.Fs.read_exact_at(fd,offset,32)?
+    let first = std.bytes.load_u64_le(h,12)
+    let size = std.bytes.load_u32_le(h,20).to_u64()
+    if std.bytes.load_u32_le(h,0)!=std.bytes.load_u32_le(std.bytes.of_str("BST1"),0) ||
+        std.bytes.load_u64_le(h,4)!=offset || first==0 || first>std.sys.MAX_FILE_LEN ||
+        (expected_first!=0 && first!=expected_first) || !plausible(size) ||
+        std.hash.crc32c(h[0..28])!=std.bytes.load_u32_le(h,28) { fail Error.Corrupt }
+    if size>end-offset-32 { return .None }
+    let body = std.sys.Fs.read_exact_at(fd,offset+32,size)?
+    if std.hash.crc32c(body)!=std.bytes.load_u32_le(h,24) { fail Error.Corrupt }
+    .Some(decode(body,offset,first)?)
+}
