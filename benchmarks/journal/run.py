@@ -29,7 +29,9 @@ def batches(n, width, size):
     return [[item(i, j) for j in range(width)] for i in range(n)]
 
 
-def call(root, lang, mode, runs=1, *, fail=False, probe=None, timed=False):
+def call(root, lang, mode, runs=1, *, fail=False, probe=None, timed=False, witness=None):
+    if mode == "bin-verify":
+        (root / "state").unlink(missing_ok=True)
     cmd = [OUT / lang, mode, root, str(runs)]
     if timed:
         cmd = ["/usr/bin/time", "-l", *cmd]
@@ -44,16 +46,23 @@ def call(root, lang, mode, runs=1, *, fail=False, probe=None, timed=False):
         p = subprocess.run(cmd, capture_output=True)
     if fail:
         assert p.returncode > 0 and not p.stdout, (cmd, p)
+        if lang.startswith("blood"):
+            assert p.returncode == 1 and b"blood failure:" in p.stderr, (cmd, p)
         return
     if p.returncode:
         raise RuntimeError((cmd, p.stderr[:500]))
     if timed:
-        elapsed, samples = p.stdout.splitlines()
+        lines = p.stdout.splitlines()
+        if witness is not None:
+            assert int(lines.pop(0)) == witness * runs, (lang, mode, lines, witness)
+        elapsed, samples = lines
         ns = json.loads(samples)
         rss = int(re.search(rb"(\d+)\s+maximum resident", p.stderr)[1])
         assert len(ns) == runs and min(ns) > 0
         assert int(elapsed) >= sum(ns)
         return ns, rss, int(elapsed)
+    if mode == "bin-verify":
+        return (root / "state").read_bytes(), int(p.stdout)
     if mode == "verify":
         state, tip = p.stdout.splitlines()
         return json.loads(state), int(tip)

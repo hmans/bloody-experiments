@@ -1,0 +1,222 @@
+namespace bloodstream
+
+// The snapshot retains Vote's fields. The suffix stores opaque bytes,
+// because a certified batch is no longer a UTF-8 JSON string.
+priv struct BinRecord { sequence: u64, subject: str, payload: Vec<u8> }
+priv struct BinVote {
+    quorum: bool = false, tip: u32 = 0, group: str = "", epoch: str = "",
+    id: u64 = 0, promised: u64 = 0, accepted: u64 = 0, slot: u64 = 0,
+    value: Vec<Write> = [], suffix: Vec<BinRecord> = [], base: u64 = 0,
+}
+
+priv fn put_text(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn batch_size(batch: Vec<Write>) -> u64 {
+    let n: u64 = 4
+    for w in batch { n += 8+w.subject.len()+w.payload.len() }
+    n
+}
+
+priv fn put_batch(mut out: std.bytes.Bytes, batch: Vec<Write>) {
+    out.push_u32_le(batch.len().to_u32())
+    for w in batch {
+        put_text(mut out,w.subject)
+        put_text(mut out,w.payload)
+    }
+}
+
+priv fn packed_batch(batch: Vec<Write>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(batch_size(batch))
+    put_batch(mut out,batch)
+    out.into_vec()
+}
+
+priv fn packed_vote(v: BinVote) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(if v.quorum { 1 } else { 0 })
+    out.push_u32_le(v.tip)
+    put_text(mut out,v.group)
+    put_text(mut out,v.epoch)
+    out.push_u64_le(v.id)
+    out.push_u64_le(v.promised)
+    out.push_u64_le(v.accepted)
+    out.push_u64_le(v.slot)
+    put_batch(mut out,v.value)
+    out.push_u32_le(v.suffix.len().to_u32())
+    for r in v.suffix {
+        out.push_u64_le(r.sequence)
+        put_text(mut out,r.subject)
+        out.push_u32_le(r.payload.len().to_u32())
+        out.push_bytes(r.payload.view_of())
+    }
+    out.push_u64_le(v.base)
+    out
+}
+
+priv fn bin_frame(magic: str, offset: u64, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(28+body.len())
+    out.push_str(magic)
+    out.push_u64_le(offset)
+    out.push_u64_le(body.len())
+    out.push_u32_le(std.hash.crc32c(body))
+    let check = std.hash.crc32c(out.view_of())
+    out.push_u32_le(check)
+    out.push_bytes(body)
+    out
+}
+
+priv fn append_bin(root: str, through: u64, batch: Vec<Write>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("$root/r3.bin",.ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let off = std.sys.Fs.size(fd)?
+    let size = 24+batch_size(batch)
+    if off==0 || off>8388608 || through>=256 || batch.len()>65536 || size+28>8388608-off { fail wire_error() }
+    let body = std.bytes.Bytes.with_capacity(size)
+    body.push_u64_le(3)
+    body.push_u64_le(through)
+    body.push_u32_le((through+1).to_u32())
+    put_batch(mut body,batch)
+    body.push_u32_le(0)
+    let frame = bin_frame("R3DB",off,body.view_of())
+    let n: u64 = 0
+    while n < frame.len() {
+        let written = std.sys.Fs.write_at(fd,off+n,frame.view_of()[n..frame.len()])?
+        if written==0 { fail wire_error() }
+        n += written
+    }
+    std.sys.Fs.sync(fd,.Stable)?
+}
+
+priv fn bin64(mut r: std.bytes.Reader) -> u64 fails { Corrupt } {
+    let .Some(n) = r.u64_le() else { fail Corrupt {} }
+    n
+}
+
+priv fn bin32(mut r: std.bytes.Reader) -> u32 fails { Corrupt } {
+    let .Some(n) = r.u32_le() else { fail Corrupt {} }
+    n
+}
+
+priv fn bin_text(mut r: std.bytes.Reader) -> str fails { Corrupt } {
+    let n = bin32(mut r)?
+    let .Some(b) = r.take(n.to_u64()) else { fail Corrupt {} }
+    std.text.from_utf8_slice(b) catch { _ => fail Corrupt {} }
+}
+
+priv fn bin_count(mut r: std.bytes.Reader, width: u64) -> u64 fails { Corrupt } {
+    let n = bin32(mut r)?.to_u64()
+    if n>65536 || n>r.remaining()/width { fail Corrupt {} }
+    n
+}
+
+priv fn bin_batch(mut r: std.bytes.Reader) -> Vec<Write> fails { Corrupt } {
+    let n = bin_count(mut r,8)?
+    let batch: Vec<Write> = Vec.with_capacity(n)
+    for i in 0..n {
+        let subject = bin_text(mut r)?
+        let payload = bin_text(mut r)?
+        batch.push(Write { subject, payload })
+    }
+    batch
+}
+
+priv fn bin_snapshot(mut r: std.bytes.Reader) -> BinVote fails { Corrupt } {
+    let .Some(q) = r.u8() else { fail Corrupt {} }
+    if q>1 { fail Corrupt {} }
+    let v = BinVote { quorum: q==1 }
+    v.tip = bin32(mut r)?
+    v.group = bin_text(mut r)?
+    v.epoch = bin_text(mut r)?
+    v.id = bin64(mut r)?
+    v.promised = bin64(mut r)?
+    v.accepted = bin64(mut r)?
+    v.slot = bin64(mut r)?
+    v.value = bin_batch(mut r)?
+    let count = bin_count(mut r,16)?
+    for i in 0..count {
+        let sequence = bin64(mut r)?
+        let subject = bin_text(mut r)?
+        let n = bin32(mut r)?
+        let .Some(payload) = r.take(n.to_u64()) else { fail Corrupt {} }
+        v.suffix.push(BinRecord { sequence, subject, payload: payload.to_vec() })
+    }
+    v.base = bin64(mut r)?
+    if v.accepted>v.promised || v.base>std.u64.MAX-count { fail Corrupt {} }
+    v
+}
+
+
+priv fn apply_bin(mut v: BinVote, mut r: std.bytes.Reader) -> u32 fails { Corrupt } {
+    let promised = bin64(mut r)?
+    let through = bin64(mut r)?
+    let tip = bin32(mut r)?
+    let accept = bin_batch(mut r)?
+    let learn = bin_batch(mut r)?
+    let prior = v.base + v.suffix.len()
+    if promised<v.promised || promised==0 || through<prior ||
+        (!learn.is_empty() && (!accept.is_empty() || through==prior)) { fail Corrupt {} }
+    let certified = if learn.is_empty() { through } else { through-1 }
+    if certified>prior {
+        if certified!=prior+1 || v.slot!=certified || v.accepted==0 ||
+            v.accepted!=v.promised || v.value.is_empty() { fail Corrupt {} }
+        let payload = packed_batch(v.value)
+        v.suffix.push(BinRecord { sequence: certified, subject: "r3.batch", payload })
+    }
+    if !learn.is_empty() {
+        v.suffix.push(BinRecord { sequence: through, subject: "r3.batch", payload: packed_batch(learn) })
+    }
+    if through>prior {
+        v.slot = 0
+        v.accepted = 0
+        v.value.clear()
+    }
+    v.promised = promised
+    if !accept.is_empty() {
+        if through==std.u64.MAX { fail Corrupt {} }
+        if v.accepted==promised {
+            if v.value.len()!=accept.len() { fail Corrupt {} }
+            for i in 0..accept.len() {
+                if v.value[i].subject!=accept[i].subject || v.value[i].payload!=accept[i].payload { fail Corrupt {} }
+            }
+        }
+        v.slot = through+1
+        v.accepted = promised
+        v.value = accept
+    }
+    tip
+}
+
+priv fn replay_bin(data: [u8]) -> (BinVote,u32) fails { Corrupt } {
+    let v = BinVote {}
+    let tip: u32 = 0
+    let at: u64 = 0
+    let count: u64 = 0
+    while data.len()-at>=28 {
+        let h = data[at..at+24]
+        if std.hash.crc32c(h)!=std.bytes.load_u32_le(data,at+24) ||
+            h[0]!=82 || h[1]!=51 || h[2]!=(if at==0 { 86 } else { 68 }) || h[3]!=66 ||
+            std.bytes.load_u64_le(h,4)!=at { fail Corrupt {} }
+        let size = std.bytes.load_u64_le(h,12)
+        if size==0 || size>8388608-at-28 { fail Corrupt {} }
+        if size>data.len()-at-28 { break }
+        let body = data[at+28..at+28+size]
+        if std.hash.crc32c(body)!=std.bytes.load_u32_le(h,20) { fail Corrupt {} }
+        let r = std.bytes.Reader.new(body)
+        if at==0 {
+            v = bin_snapshot(mut r)?
+            tip = v.tip
+        } else {
+            count += 1
+            if count>256 { fail Corrupt {} }
+            tip = apply_bin(mut v,mut r)?
+        }
+        if !r.is_empty() { fail Corrupt {} }
+        at += 28+size
+    }
+    if at==0 { fail Corrupt {} }
+    (v,tip)
+}

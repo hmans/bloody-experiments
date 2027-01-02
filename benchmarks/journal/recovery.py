@@ -100,12 +100,13 @@ def prepare(root, data):
     return raw
 
 
-def memory(root, reader):
+def memory(root, reader, binary=False):
     env = os.environ.copy()
     go = reader.startswith("go")
     if not go:
         env["DYLD_INSERT_LIBRARIES"] = str(OUT / "alloc.dylib")
-    p = subprocess.run([OUT / reader, "alloc", root, str(RUNS)], env=env,
+    mode = ("bin-alloc" if go else "bin-replay") if binary else "alloc"
+    p = subprocess.run([OUT / reader, mode, root, str(RUNS)], env=env,
                        check=True, capture_output=True)
     counters = p.stdout.splitlines()[1] if go else re.search(rb"alloc (.*)", p.stderr)[1]
     result = list(map(int, counters.split()))

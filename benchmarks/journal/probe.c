@@ -24,6 +24,11 @@ static void mark(char c) {
 static ssize_t observe_write(int fd, const void *buf, size_t size, off_t off) {
     journal_fd = fd;
     mark('W');
+    static unsigned calls;
+    if (getenv("FAIL_SECOND_WRITE") && ++calls == 2) {
+        errno = EIO;
+        return -1;
+    }
     if (getenv("SHORT_WRITE") && size > 32) size = 32;
     return pwrite(fd, buf, size, off);
 }
